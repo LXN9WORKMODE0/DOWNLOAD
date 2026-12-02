@@ -14,3 +14,7 @@ legacy-source,forecast-drive,gefs/data/raw/gefs,historical_inventory,,,,2026-10-
 legacy-source,forecast-drive,gfs.zip,historical_inventory,,,,2026-10-10
 legacy-source,forecast-drive,tigge.zip,historical_inventory,,,,2026-10-10
 hydrodynamics-2024,ifs-annual-fc01,full_range/hydrodynamics/surface/2024/hydrodynamics_surface_2024.grib,annual_verified,42375642480,366984,732,2024 UTC initializations
+hydrodynamics-2020,ifs-annual-fc01,full_range/hydrodynamics/surface/2020/hydrodynamics_surface_2020.grib,annual_verified,40317967080,349164,732,2020 UTC initializations
+hydrodynamics-2021,ifs-annual-fc01,full_range/hydrodynamics/surface/2021/hydrodynamics_surface_2021.grib,annual_verified,40207808700,348210,730,2021 UTC initializations
+hydrodynamics-2022,ifs-annual-fc01,full_range/hydrodynamics/surface/2022/hydrodynamics_surface_2022.grib,annual_verified,40207808700,348210,730,2022 UTC initializations
+hydrodynamics-2023,ifs-annual-fc01,full_range/hydrodynamics/surface/2023/hydrodynamics_surface_2023.grib,annual_verified,40207808700,348210,730,2023 UTC initializations

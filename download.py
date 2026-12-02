@@ -1,20 +1,25 @@
 """Download and verify regional IFS forecasts. Run with --help for entry points."""
 import argparse
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
 import shutil
 import re
 import sys
+from threading import Event, Lock, Thread
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from urllib.parse import urljoin, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 import eccodes as ec
 from ecmwfapi import ECMWFService
+from ecmwfapi import api as ecmwf_api
 from ecmwfapi.api import ANONYMOUS_APIKEY_VALUES, get_apikey_values
 
 
@@ -57,10 +62,9 @@ def save(path, obj):
 
 
 @contextmanager
-def writer(root, plan):
+def writer_lock(path):
     # OS releases the lock on exit, including crashes.
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / ".writer").open("a+b") as lock:
+    with path.open("a+b") as lock:
         lock.seek(0)
         if os.name == "nt":
             import msvcrt
@@ -68,6 +72,13 @@ def writer(root, plan):
         else:
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+@contextmanager
+def writer(root, plan):
+    root.mkdir(parents=True, exist_ok=True)
+    with writer_lock(root / ".writer"):
         spec = root / "plan.json"
         if spec.exists() and json.loads(spec.read_text(encoding="utf8")) != plan:
             raise ValueError("Configuration differs from stored plan; use a separate --root.")
@@ -76,9 +87,180 @@ def writer(root, plan):
         yield
 
 
+def direct_opener(*handlers):
+    return build_opener(ProxyHandler({}), *handlers)
+
+
+_mars_transport_lock = Lock()
+_mars_transport_users = 0
+
+
+@contextmanager
+def mars_transport():
+    # Overlapping catalogue and retrieval calls must keep both SDK HTTP entry points direct.
+    global _mars_transport_users, _mars_original_transport
+    with _mars_transport_lock:
+        if not _mars_transport_users:
+            _mars_original_transport = ecmwf_api.build_opener, ecmwf_api.urlopen
+            ecmwf_api.build_opener = direct_opener
+            ecmwf_api.urlopen = direct_opener().open
+        _mars_transport_users += 1
+    try:
+        yield
+    finally:
+        with _mars_transport_lock:
+            _mars_transport_users -= 1
+            if not _mars_transport_users:
+                ecmwf_api.build_opener, ecmwf_api.urlopen = _mars_original_transport
+
+
+def execute_mars(selection, target, log):
+    with mars_transport():
+        return ECMWFService("mars", log=log).execute(selection, str(target))
+
+
+def mars_connection():
+    key, url, email = get_apikey_values()
+    return ecmwf_api.Connection(url.rstrip("/"), key=key, email=email)
+
+
+def submit_order(root, batch, plan, cost):
+    receipt = root / f"{tag(batch)}.pending.json"
+    if receipt.exists():
+        raise ValueError(f"An ECMWF order is already recorded in {receipt}")
+    with mars_transport():
+        connection = mars_connection()
+        connection.submit(connection.url + "/services/mars/requests", request(batch, plan))
+    if not connection.location:
+        raise RuntimeError("MARS did not return an order location")
+    save(receipt, {"location": connection.location, "request_id": connection.last["name"],
+                   "submitted_utc": datetime.now(timezone.utc).isoformat(), "cost": cost,
+                   "status_events": [{"status": connection.status or "submitted",
+                                      "utc": datetime.now(timezone.utc).isoformat()}]})
+    return receipt
+
+
+def observe_order(receipt, pending, status):
+    events = pending.setdefault("status_events", [])
+    if status and (not events or events[-1]["status"] != status):
+        events.append({"status": status, "utc": datetime.now(timezone.utc).isoformat()})
+        try:
+            save(receipt, pending)
+        except PermissionError:
+            events.pop()  # A dashboard read can briefly prevent replacement on Windows.
+
+
+def watch_order(receipt, stopped):
+    try:
+        pending = json.loads(receipt.read_text(encoding="utf-8"))
+        connection = mars_connection()
+        origin, location = urlsplit(connection.url), urlsplit(pending["location"])
+        if (location.scheme, location.netloc) != (origin.scheme, origin.netloc):
+            return
+        headers = {"From": connection.email, "X-ECMWF-KEY": connection.key}
+        opener = direct_opener(ecmwf_api.Ignore303)
+        while not stopped.is_set() and receipt.exists():
+            with opener.open(Request(pending["location"], headers=headers), timeout=10) as response:
+                status = json.load(response).get("status")
+            if stopped.is_set():
+                return
+            observe_order(receipt, pending, status)
+            if status in ("complete", "aborted", "failed", "cancelled"):
+                return
+            stopped.wait(20)
+    except (OSError, ValueError, KeyError, ecmwf_api.APIException) as error:
+        print(f"Order status monitoring stopped: {type(error).__name__}", flush=True)
+
+
+def write_transfer_progress(path, batch, downloaded, total, started, window_started, window_bytes):
+    now = time.monotonic()
+    if now - window_started < 1 and downloaded < total:
+        return window_started, window_bytes
+    rate = (downloaded - window_bytes) / max(now - window_started, 0.001)
+    elapsed = now - started
+    try:
+        save(path, {"batch": batch, "downloaded_bytes": downloaded, "total_bytes": total,
+                    "speed_bytes_s": round(rate, 1), "elapsed_s": round(elapsed, 1),
+                    "sampled_utc": datetime.now(timezone.utc).isoformat()})
+    except PermissionError:
+        return window_started, window_bytes  # Windows may briefly hold the dashboard's read handle.
+    return now, downloaded
+
+
+def transfer_result(url, size, target, log, progress=None):
+    started = time.monotonic()
+    initial_size = target.stat().st_size if target.exists() else 0
+    existing = initial_size
+    window_started, window_bytes = started, initial_size
+    for attempt in range(10):
+        if existing > size:
+            raise ValueError(f"Partial file is larger than the MARS result: {target}")
+        if existing == size:
+            break
+        headers = {"Range": f"bytes={existing}-"} if existing else {}
+        try:
+            with direct_opener().open(Request(url, headers=headers), timeout=90) as response:
+                if existing and (response.status != 206 or response.headers.get("Content-Range") !=
+                                 f"bytes {existing}-{size - 1}/{size}"):
+                    raise ValueError(f"MARS returned an unexpected byte range for {target}")
+                log(f"Transferring {size - existing} bytes into {target}")
+                with target.open("ab") as output:
+                    while chunk := response.read(1024 * 1024):
+                        output.write(chunk)
+                        if progress:
+                            window_started, window_bytes = progress(
+                                output.tell(), size, started, window_started, window_bytes)
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+            if attempt == 9 or (isinstance(error, HTTPError) and error.code < 500 and error.code != 429):
+                raise
+        existing = target.stat().st_size if target.exists() else 0
+        if existing != size and attempt < 9:
+            time.sleep(60)
+    if existing != size:
+        raise OSError(f"Incomplete MARS result: {target}")
+    if initial_size < size:
+        rate = (size - initial_size) / max(time.monotonic() - started, 0.001)
+        log(f"Transfer rate {rate:.0f} bytes/s")
+
+
+def download_pending(receipt, target, log, progress=None):
+    pending = json.loads(receipt.read_text(encoding="utf-8"))
+    with mars_transport():
+        connection = mars_connection()
+        connection.location = pending["location"]
+        origin = urlsplit(connection.url)
+        location = urlsplit(connection.location)
+        if (location.scheme, location.netloc) != (origin.scheme, origin.netloc):
+            raise ValueError(f"MARS order location is outside the configured API: {receipt}")
+        log(f"Request id: {pending['request_id']}")
+        connection.GET(connection.location)
+        status = None
+        while True:
+            if connection.status != status:
+                status = connection.status
+                observe_order(receipt, pending, status)
+                log(f"Request is {status}")
+            if connection.ready():
+                break
+            if status in ("aborted", "failed", "cancelled"):
+                raise RuntimeError(f"MARS order {pending['request_id']} ended with status {status}")
+            connection.wait()
+        result = connection.result()
+    transfer_result(urljoin(connection.url + "/", result["href"]), result["size"], target, log, progress)
+    return connection
+
+
+def retire_order(receipt, connection=None):
+    if connection is None:
+        connection = mars_connection()
+        connection.location = json.loads(receipt.read_text(encoding="utf-8"))["location"]
+    with mars_transport():
+        connection.cleanup()
+    receipt.unlink(missing_ok=True)
+
+
 def check_access(root):
     from urllib.parse import urlsplit
-    from urllib.request import getproxies, proxy_bypass
     # The project's .env is an ECMWF Web API JSON key file.
     project_key = HERE / ".env"
     if project_key.is_file():
@@ -98,7 +280,7 @@ def check_access(root):
     reachable = False
     winerror = None
     try:
-        with urlopen(endpoint + "/", timeout=10) as response:
+        with direct_opener().open(endpoint + "/", timeout=10) as response:
             status = response.status
             reachable = True
     except HTTPError as exc:
@@ -116,12 +298,11 @@ def check_access(root):
     except Exception as exc:
         decoder = type(exc).__name__
     remote = urlsplit(endpoint)
-    proxy = None if proxy_bypass(remote.hostname) else getproxies().get(remote.scheme)
-    proxy_host = urlsplit(proxy).hostname if proxy else None
     network_disabled = os.getenv("CODEX_SANDBOX_NETWORK_DISABLED") == "1"
     report = dict(utc=datetime.now(timezone.utc).isoformat(), host=remote.hostname,
                   credential_state=credential_state, reachable=reachable,
-                  winerror=winerror, proxy_host=proxy_host, sandbox_network_disabled=network_disabled,
+                  winerror=winerror, network_mode="direct", proxy_host=None,
+                  sandbox_network_disabled=network_disabled,
                   probe_result=status, probe_seconds=probe_seconds, eccodes_sample=decoder)
     save(root / "connection.json", report)
     print(json.dumps(report, ensure_ascii=True), flush=True)
@@ -183,10 +364,14 @@ def validate(path, batch, plan):
                 actual_grid = tuple(map(get, ("Ni","Nj","latitudeOfFirstGridPointInDegrees",
                     "longitudeOfFirstGridPointInDegrees","latitudeOfLastGridPointInDegrees",
                     "longitudeOfLastGridPointInDegrees","iDirectionIncrementInDegrees","jDirectionIncrementInDegrees")))
-                if (actual_grid != grid or get("gridType") != "regular_ll" or get("centre") != "ecmf"
+                message_size = ec.codes_get_message_size(gid)
+                # Windows long is 32-bit. Derive the offset from the stream position so large files
+                # remain verifiable after ecCodes' C offset accessor reaches its 2 GiB limit.
+                actual_offset = src.tell() - message_size
+                if (actual_offset != offset or actual_grid != grid
+                        or get("gridType") != "regular_ll" or get("centre") != "ecmf"
                         or get("dataType") != "fc" or str(get("stepUnits")) not in ("1", "h")
-                        or get("numberOfPoints") != grid[0]*grid[1]
-                        or ec.codes_get_message_offset(gid) != offset):
+                        or get("numberOfPoints") != grid[0]*grid[1]):
                     raise ValueError(f"Unexpected grid, product, units or framing at {ident}")
                 cycle = dates.get((day,hour))
                 if cycle is None:
@@ -213,7 +398,7 @@ def validate(path, batch, plan):
                     raise ValueError(f"Invalid accumulation window {ident}")
                 masks[day,hour] |= bit
                 count += 1
-                offset += ec.codes_get_message_size(gid)
+                offset += message_size
             finally:
                 ec.codes_release(gid)
         if offset != path.stat().st_size:
@@ -230,7 +415,7 @@ def tag(batch):
     return batch[0].strftime("%Y%m%d%H") + "_" + batch[-1].strftime("%Y%m%d%H")
 
 
-def archive_cost(root, batch, plan):
+def archive_cost(root, batch, plan, log=None):
     # LIST only takes archive selection keys; area/grid are retrieval post-processing.
     selection = {k:v for k,v in request(batch,plan).items() if k not in ("grid","area","expect")}
     mars = "list, output=cost, " + ", ".join(f"{k}={v}" for k,v in selection.items())
@@ -239,7 +424,7 @@ def archive_cost(root, batch, plan):
     path = directory / (tag(batch) + ".txt")
     tmp = path.with_suffix(".part")
     start = time.monotonic()
-    ECMWFService("mars",log=lambda msg: None).execute(mars,str(tmp))
+    execute_mars(mars, tmp, log or (lambda msg: None))
     raw = tmp.read_text(encoding="utf8")
     keys = re.findall(r"(?m)^\s*(\w+)\s*=\s*(\d+)\s*;",raw)
     values = {k:int(v) for k,v in keys}
@@ -258,9 +443,11 @@ def archive_cost(root, batch, plan):
     return values
 
 
-def select_batch(root, candidates, plan):
+def select_batch(root, candidates, plan, *, monthly=False):
     """Compare nested selections to the exact first run, using fresh catalogue costs."""
     sizes = [n for n in reversed(SIZES) if n <= len(candidates)]
+    if monthly:
+        sizes = sorted({len(candidates), *sizes, *(n for n in (16, 32) if n < len(candidates))}, reverse=True)
     costs = {}
     def probe(n):
         if n not in costs:
@@ -287,7 +474,7 @@ def select_batch(root, candidates, plan):
             list_s=round(sum(v["list_s"] for v in costs.values()),3))
 
 
-def fetch(root, batch, plan, cost, trial=None):
+def fetch(root, batch, plan, cost, trial=None, notify=None, *, pending=None, on_transfer=None):
     folder = root / str(batch[0].year) / ("tape_pilot_chunks" if trial else "chunks")
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / (tag(batch) + ".grib")
@@ -297,20 +484,42 @@ def fetch(root, batch, plan, cost, trial=None):
     tmp = target.with_suffix(".part")
     start = time.monotonic()
     events = {}
+    progress_path = root / str(batch[0].year) / "active-transfer.json"
     row = dict(trial=trial, archive_cost=cost, batch=tag(batch), cycles=len(batch), utc=datetime.now(timezone.utc).isoformat())
+    if pending is not None:
+        row["transfer_start_bytes"] = tmp.stat().st_size if tmp.exists() else 0
+        print(f"Picking up {row['batch']}", flush=True)
+        submitted_utc = json.loads(pending.read_text(encoding="utf-8")).get("submitted_utc")
+        if submitted_utc:
+            row["order_submitted_utc"] = submitted_utc
+            row["submission_lead_s"] = round((datetime.fromisoformat(row["utc"]) -
+                                              datetime.fromisoformat(submitted_utc)).total_seconds(), 3)
 
     def log(msg):
+        if notify is not None:
+            notify(msg)
         if msg == "Request submitted" or msg.startswith("Request is "):
             events.setdefault(msg, time.monotonic())
             print(msg, flush=True)
         elif msg.startswith(("Transfering ", "Transferring ")):
+            events.setdefault("transfer_utc", datetime.now(timezone.utc).isoformat())
+            if "transfer" not in events and on_transfer is not None:
+                on_transfer()
             events.setdefault("transfer", time.monotonic())
+            if notify is None:
+                print(msg, flush=True)
         elif msg.startswith("Transfer rate "):
             events["last_transfer_end"] = time.monotonic()
         elif msg.startswith("Request id: "):
             row["request_id"] = msg.split(": ", 1)[1]
     try:
-        ECMWFService("mars", log=log).execute(request(batch, plan), str(tmp))
+        if pending is None:
+            execute_mars(request(batch, plan), tmp, log)
+        else:
+            def progress(downloaded, total, started, window_started, window_bytes):
+                return write_transfer_progress(progress_path, row["batch"], downloaded, total,
+                                               started, window_started, window_bytes)
+            connection = download_pending(pending, tmp, log, progress)
         done = time.monotonic()
         row["bytes"] = tmp.stat().st_size
         transfer = events.get("transfer")
@@ -319,6 +528,22 @@ def fetch(root, batch, plan, cost, trial=None):
         completed = events.get("Request is complete")
         if submitted and completed:
             row["to_ready_s"] = round(completed-submitted,3)
+        if pending is not None and completed:
+            row["pickup_to_ready_s"] = round(completed-start, 3)
+            receipt_data = json.loads(pending.read_text(encoding="utf-8"))
+            transitions = receipt_data.get("status_events", [])
+            submitted_at = receipt_data.get("submitted_utc")
+            active_at = next((item["utc"] for item in transitions if item["status"] == "active"), None)
+            complete_at = next((item["utc"] for item in transitions if item["status"] == "complete"), None)
+            if submitted_at and active_at:
+                row["queue_s"] = round((datetime.fromisoformat(active_at) -
+                                         datetime.fromisoformat(submitted_at)).total_seconds(), 3)
+            if active_at and complete_at:
+                row["service_s"] = round((datetime.fromisoformat(complete_at) -
+                                          datetime.fromisoformat(active_at)).total_seconds(), 3)
+            if complete_at and events.get("transfer_utc"):
+                row["ready_to_pickup_s"] = round((datetime.fromisoformat(events["transfer_utc"]) -
+                                                   datetime.fromisoformat(complete_at)).total_seconds(), 3)
         if submitted and transfer:
             row["archive_wait_and_service_s"] = round(transfer-submitted, 3)
         if submitted and active:
@@ -329,7 +554,12 @@ def fetch(root, batch, plan, cost, trial=None):
             row["transfer_s"] = round(events["last_transfer_end"]-transfer, 3)
         row["retrieve_s"] = round(done-start, 3)
         row["phase"] = "validation"
+        if pending is not None:
+            print("Validation started", flush=True)
+        if notify is not None:
+            notify("Validation started")
         row["fields"] = validate(tmp, batch, plan)
+        row["validation_s"] = round(time.monotonic()-done, 3)
         tmp.replace(target)
         row["phase"] = "verified"
         row["ok"] = True
@@ -341,6 +571,9 @@ def fetch(root, batch, plan, cost, trial=None):
         with (root / "timings.jsonl").open("a", encoding="utf8") as f:
             f.write(json.dumps(row) + "\n")
         print(json.dumps(row), flush=True)
+    if pending is not None:
+        progress_path.unlink(missing_ok=True)
+        retire_order(pending, connection)
     return target
 
 
@@ -419,7 +652,7 @@ def summarize(root, year):
     return result
 
 
-def annual(root, year, width, plan):
+def annual(root, year, width, plan, monthly_from=None):
     timeline = cycles(year)
     folder = root / str(year)
     folder.mkdir(exist_ok=True)
@@ -434,27 +667,82 @@ def annual(root, year, width, plan):
             first, last = [datetime.strptime(s,"%Y%m%d%H") for s in p.stem.split("_")]
             if first not in starts or last > starts[first][0]:
                 starts[first] = (last,p)
-        i = 0
-        ordered = []
-        while i < len(timeline):
-            first = timeline[i]
-            if first in starts:
-                last, path = starts[first]
-                end_index = timeline.index(last)+1
-                validate(path,timeline[i:end_index],plan)
-                ordered.append(path)
+        indexes = {item: index for index, item in enumerate(timeline)}
+        pending = {}
+        for receipt in folder.glob("*.pending.json"):
+            first, last = (datetime.strptime(item, "%Y%m%d%H") for item in
+                           receipt.name.removesuffix(".pending.json").split("_"))
+            if first in starts and starts[first][0] == last:
+                validate(starts[first][1], timeline[indexes[first]:indexes[last]+1], plan)
+                retire_order(receipt)
             else:
-                end_index = min(i+width,len(timeline))
-                end_index = next((j for j in range(i+1,end_index) if timeline[j] in starts or horizon(timeline[j]) != horizon(first)),end_index)
-                # Any multi-date request uses both configured daily cycles.
-                if first.hour != 0:
-                    end_index = i+1
-                elif end_index-i > 1 and (end_index-i)%2:
-                    end_index -= 1
-                batch,cost = select_batch(root,timeline[i:end_index],plan)
-                end_index = i+len(batch)
-                ordered.append(fetch(root,batch,plan,cost))
-            i = end_index
+                pending[first] = (last, receipt)
+
+        watch_threads = {}
+
+        def prepare(index, *, ahead=False):
+            while index < len(timeline) and timeline[index] in starts:
+                index = indexes[starts[timeline[index]][0]] + 1
+            if index == len(timeline):
+                return None
+            first = timeline[index]
+            if first in pending:
+                last, receipt = pending[first]
+                batch = timeline[index:indexes[last]+1]
+                return batch, json.loads(receipt.read_text(encoding="utf-8"))["cost"], receipt
+            monthly = monthly_from is not None and first.month >= monthly_from
+            end_index = len(timeline) if monthly else min(index+width,len(timeline))
+            end_index = next((j for j in range(index+1,end_index) if timeline[j] in starts
+                              or timeline[j] in pending or horizon(timeline[j]) != horizon(first)
+                              or (monthly_from is not None and timeline[j].month != first.month)),end_index)
+            if first.hour != 0:
+                end_index = index+1
+            elif (end_index-index) % 2 and end_index-index > 1:
+                end_index -= 1
+            batch,cost = select_batch(root,timeline[index:end_index],plan,monthly=monthly)
+            receipt = None
+            if pipeline:
+                receipt = submit_order(folder, batch, plan, cost)
+                if ahead:
+                    print(f"Prefetch submitted {tag(batch)}", flush=True)
+                    stop = Event()
+                    thread = Thread(target=watch_order, args=(receipt, stop), daemon=True)
+                    watch_threads[receipt] = (stop, thread)
+                    thread.start()
+            return batch, cost, receipt
+
+        pipeline = plan["group"] == "hydrodynamics"
+        ordered = []
+        future = None
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            i = 0
+            while i < len(timeline):
+                first = timeline[i]
+                if first in starts:
+                    last, path = starts[first]
+                    end_index = indexes[last]+1
+                    validate(path,timeline[i:end_index],plan)
+                    ordered.append(path)
+                else:
+                    batch, cost, receipt = future.result() if future else prepare(i)
+                    if batch[0] != first:
+                        raise ValueError("Prepared MARS order does not match the next uncovered cycle")
+                    future = None
+                    end_index = i+len(batch)
+
+                    def prefetch():
+                        nonlocal future
+                        if end_index < len(timeline):
+                            future = executor.submit(prepare, end_index, ahead=True)
+
+                    if receipt in watch_threads:
+                        stop, thread = watch_threads.pop(receipt)
+                        stop.set()
+                        thread.join()
+                    path = fetch(root,batch,plan,cost,pending=receipt,
+                                 on_transfer=prefetch if pipeline else None)
+                    ordered.append(path)
+                i = end_index
         need = sum(p.stat().st_size for p in ordered)
         if shutil.disk_usage(folder).free < need:
             raise OSError("Insufficient free space for annual merge; verified chunks retained.")
@@ -475,8 +763,12 @@ def main():
     parser.add_argument("--year", type=int, default=2024, choices=CONFIG["years"])
     parser.add_argument("--root", type=Path, default=HERE / "output")
     parser.add_argument("--batch", type=int, choices=SIZES, help="explicit cycles per production request")
+    parser.add_argument("--monthly-from", type=int, choices=range(1,13), metavar="MONTH",
+                        help="for a hydrodynamics year run, try one order per month from MONTH onward")
     parser.add_argument("--group",choices=[*GROUPS,"all"],default="hydrodynamics")
     args = parser.parse_args()
+    if args.monthly_from is not None and (args.action != "year" or args.group != "hydrodynamics"):
+        parser.error("--monthly-from requires year --group hydrodynamics")
     groups = list(GROUPS) if args.group=="all" else [args.group]
     for group in groups:
         run_group(args,group)
@@ -506,11 +798,16 @@ def run_group(args, group):
             if args.action == "report":
                 summarize(root,args.year)
                 continue
+            if args.action == "year":
+                folder = root / str(args.year)
+                folder.mkdir(exist_ok=True)
+                with writer_lock(folder / ".writer"):
+                    check_access(root)
+                    annual(root,args.year,args.batch or max(SIZES),plan,args.monthly_from)
+                continue
             check_access(root)
             if args.action == "benchmark":
                 benchmark(root,args.year,plan)
-            elif args.action == "year":
-                annual(root,args.year,args.batch or max(SIZES),plan)
 
 
 if __name__ == "__main__":
