@@ -1,0 +1,47 @@
+{
+  "mars": {
+    "hydrodynamics-2020": {
+      "surface": {
+        "annual_verified": true,
+        "total_cycles": 732,
+        "verified_cycles": 732
+      }
+    },
+    "hydrodynamics-2021": {
+      "surface": {
+        "annual_verified": true,
+        "total_cycles": 730,
+        "verified_cycles": 730
+      }
+    },
+    "hydrodynamics-2022": {
+      "surface": {
+        "annual_verified": true,
+        "total_cycles": 730,
+        "verified_cycles": 730
+      }
+    },
+    "hydrodynamics-2023": {
+      "surface": {
+        "annual_verified": true,
+        "total_cycles": 730,
+        "verified_cycles": 730
+      }
+    },
+    "hydrodynamics-2024": {
+      "surface": {
+        "annual_verified": true,
+        "total_cycles": 732,
+        "verified_cycles": 732
+      }
+    },
+    "hydrodynamics-2025": {
+      "surface": {
+        "annual_verified": false,
+        "total_cycles": 730,
+        "verified_cycles": 546
+      }
+    }
+  },
+  "observed_date_cst": "2026-12-09"
+}
