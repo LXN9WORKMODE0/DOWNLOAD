@@ -37,11 +37,11 @@
     },
     "hydrodynamics-2025": {
       "surface": {
-        "annual_verified": false,
+        "annual_verified": true,
         "total_cycles": 730,
-        "verified_cycles": 546
+        "verified_cycles": 730
       }
     }
   },
-  "observed_date_cst": "2026-12-09"
+  "observed_date_cst": "2026-12-11"
 }
