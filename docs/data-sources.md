@@ -6,6 +6,12 @@
 
 公开的 ECMWF 年度分组以 [plan.json](../plan.json) 定义组别、时段、区域、层次、变量和步长。使用 [仓库入口](../README.md) 的 run.ps1／download.py，经 ECMWF Web API 向 MARS 下单。使用有档案权限的账户，凭据从本机 .ecmwfapirc 或 .env 读取。先预览，按目录成本选择每批起报数。年度验收需要分组所需产品流均有相符的 GRIB 和 verified.json，再用 catalog.py register-year 登记。
 
+### 附加变量与本地引用
+
+同年、同产品流、同网格、同层次及相同起报和预报时效下，后续组引用前序组已核验的共同字段。`field-reuse.json` 固定归档引用和待下载变量。MARS 目录查询、传输和本地 GRIB 仅包含附加变量，输出命名为 `<group>_<part>_<year>_supplemental.grib`。`verified.json` 中的 `parameters` 是该文件实际包含的变量，`references` 列出共同字段及源文件相对于数据根的路径。分析时按这份清单分别读取所需文件。登记年度资产时，同时核对附加变量文件及其引用。
+
+流域水文组 2025 年仅保存 `sf e sro ssro sd swvl1 swvl2 swvl3 swvl4`。`tp 2t 2d 10u 10v sp ssrd strd` 引用水动力组同年的年度文件。网页的数据规格列出附加变量和共同字段来源。不同空间范围或层次独立取数。
+
 本机早期 103–108°E、26–31°N MARS oper/scda 任务走 predict 工作流。oper 对应 00/12 UTC，scda 对应 06/18 UTC，区域 0.25°，配置以该任务原请求为准。两类产物都关联 ifs-mars。
 
 ### 水动力年度订单预提交

@@ -22,6 +22,8 @@ from ecmwfapi import ECMWFService
 from ecmwfapi import api as ecmwf_api
 from ecmwfapi.api import ANONYMOUS_APIKEY_VALUES, get_apikey_values
 
+from reuse_fields import annual_filename, plan_reuse, references_present
+
 
 HERE = Path(__file__).resolve().parent
 CONFIG = json.loads((HERE / "plan.json").read_text(encoding="utf-8-sig"))
@@ -474,12 +476,14 @@ def select_batch(root, candidates, plan, *, monthly=False):
             list_s=round(sum(v["list_s"] for v in costs.values()),3))
 
 
-def fetch(root, batch, plan, cost, trial=None, notify=None, *, pending=None, on_transfer=None):
-    folder = root / str(batch[0].year) / ("tape_pilot_chunks" if trial else "chunks")
+def fetch(root, batch, plan, cost, trial=None, notify=None, *, pending=None, on_transfer=None, chunk_dir="chunks"):
+    folder = root / str(batch[0].year) / ("tape_pilot_chunks" if trial else chunk_dir)
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / (tag(batch) + ".grib")
     if target.exists():
         validate(target, batch, plan)
+        if pending is not None:
+            retire_order(pending)
         return target
     tmp = target.with_suffix(".part")
     start = time.monotonic()
@@ -652,16 +656,31 @@ def summarize(root, year):
     return result
 
 
-def annual(root, year, width, plan, monthly_from=None):
+def annual(root, year, width, plan, monthly_from=None, *, data_root=None):
     timeline = cycles(year)
     folder = root / str(year)
     folder.mkdir(exist_ok=True)
-    target = folder / f"{plan['group']}_{plan['part']}_{year}.grib"
+    target = folder / annual_filename(plan["group"], plan["part"], year)
+    reuse = None
+    if not target.exists() and data_root is not None:
+        preceding = list(GROUPS)
+        candidates = [source for group in preceding[:preceding.index(plan["group"])]
+                      if (source := package(group, plan["part"])) is not None]
+        reuse = plan_reuse(data_root, folder, timeline, plan, candidates)
+    sources, remote_plan = reuse if reuse else ([], plan)
+    fragment_dir = "supplemental_chunks" if reuse else "chunks"
+    ordered = []
+    if reuse:
+        target = folder / annual_filename(plan["group"], plan["part"], year, supplemental=True)
+        print("Referencing verified local fields: " + ", ".join(
+            f"{source['group']} ({'/'.join(source['parameters'])})" for source in sources), flush=True)
+        print("MARS supplemental fields: " + "/".join(remote_plan["parameters"]), flush=True)
     if target.exists():
-        count = validate(target, timeline, plan)
+        count = validate(target, timeline, remote_plan)
     else:
         # Reuse validated benchmark chunks and any previous partially completed annual run.
-        chunks = [p for sub in ("chunks","benchmark_chunks","tape_pilot_chunks") for p in (folder / sub).glob("*.grib")]
+        dirs = (fragment_dir,) if reuse else ("chunks", "benchmark_chunks", "tape_pilot_chunks")
+        chunks = [p for sub in dirs for p in (folder / sub).glob("*.grib")]
         starts = {}
         for p in chunks:
             first, last = [datetime.strptime(s,"%Y%m%d%H") for s in p.stem.split("_")]
@@ -673,9 +692,13 @@ def annual(root, year, width, plan, monthly_from=None):
             first, last = (datetime.strptime(item, "%Y%m%d%H") for item in
                            receipt.name.removesuffix(".pending.json").split("_"))
             if first in starts and starts[first][0] == last:
-                validate(starts[first][1], timeline[indexes[first]:indexes[last]+1], plan)
+                validate(starts[first][1], timeline[indexes[first]:indexes[last]+1], remote_plan)
                 retire_order(receipt)
             else:
+                if reuse:
+                    cost = json.loads(receipt.read_text(encoding="utf-8"))["cost"]
+                    if cost.get("parameters") != remote_plan["parameters"]:
+                        raise ValueError(f"Existing MARS order uses a different selection: {receipt}")
                 pending[first] = (last, receipt)
 
         watch_threads = {}
@@ -699,10 +722,13 @@ def annual(root, year, width, plan, monthly_from=None):
                 end_index = index+1
             elif (end_index-index) % 2 and end_index-index > 1:
                 end_index -= 1
-            batch,cost = select_batch(root,timeline[index:end_index],plan,monthly=monthly)
+            candidates = timeline[index:end_index]
+            batch, cost = select_batch(root, candidates, remote_plan, monthly=monthly)
             receipt = None
-            if pipeline:
-                receipt = submit_order(folder, batch, plan, cost)
+            if pipeline or reuse:
+                if reuse:
+                    cost["parameters"] = remote_plan["parameters"]
+                receipt = submit_order(folder, batch, remote_plan, cost)
                 if ahead:
                     print(f"Prefetch submitted {tag(batch)}", flush=True)
                     stop = Event()
@@ -712,7 +738,6 @@ def annual(root, year, width, plan, monthly_from=None):
             return batch, cost, receipt
 
         pipeline = plan["group"] == "hydrodynamics"
-        ordered = []
         future = None
         with ThreadPoolExecutor(max_workers=1) as executor:
             i = 0
@@ -721,7 +746,7 @@ def annual(root, year, width, plan, monthly_from=None):
                 if first in starts:
                     last, path = starts[first]
                     end_index = indexes[last]+1
-                    validate(path,timeline[i:end_index],plan)
+                    validate(path,timeline[i:end_index],remote_plan)
                     ordered.append(path)
                 else:
                     batch, cost, receipt = future.result() if future else prepare(i)
@@ -739,7 +764,7 @@ def annual(root, year, width, plan, monthly_from=None):
                         stop, thread = watch_threads.pop(receipt)
                         stop.set()
                         thread.join()
-                    path = fetch(root,batch,plan,cost,pending=receipt,
+                    path = fetch(root, batch, remote_plan, cost, pending=receipt, chunk_dir=fragment_dir,
                                  on_transfer=prefetch if pipeline else None)
                     ordered.append(path)
                 i = end_index
@@ -751,10 +776,18 @@ def annual(root, year, width, plan, monthly_from=None):
             for p in ordered:
                 with p.open("rb") as src:
                     shutil.copyfileobj(src,dst,4*1024*1024)
-        count = validate(tmp,timeline,plan)
+        count = validate(tmp,timeline,remote_plan)
         tmp.replace(target)
-    save(folder / "verified.json", dict(year=year, cycles=len(timeline), fields=count,
-         bytes=target.stat().st_size, file=target.name, validation="GRIB headers, coverage, grid and windows"))
+    receipt = dict(year=year, cycles=len(timeline), fields=count, bytes=target.stat().st_size,
+                   file=target.name, validation="GRIB headers, coverage, grid and windows")
+    if reuse:
+        if not references_present(data_root, sources, year, len(timeline)):
+            raise ValueError("A shared archive no longer matches the supplemental download plan.")
+        receipt.update(kind="supplemental", parameters=remote_plan["parameters"], references=sources)
+    save(folder / "verified.json", receipt)
+    if reuse:
+        for path in ordered:
+            path.unlink()
 
 
 def main():
@@ -803,7 +836,7 @@ def run_group(args, group):
                 folder.mkdir(exist_ok=True)
                 with writer_lock(folder / ".writer"):
                     check_access(root)
-                    annual(root,args.year,args.batch or max(SIZES),plan,args.monthly_from)
+                    annual(root,args.year,args.batch or max(SIZES),plan,args.monthly_from,data_root=args.root)
                 continue
             check_access(root)
             if args.action == "benchmark":

@@ -1,4 +1,4 @@
-"""Serve a local, read-only dashboard for the hydrodynamics downloader."""
+"""Serve read-only dashboards for local forecast downloads."""
 
 import argparse
 import json
@@ -10,13 +10,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from download import CONFIG, HERE, cycles, horizon, package
+from download import CONFIG, GROUPS, HERE, PARTS, cycles, horizon, package
+from reuse_fields import annual_filename, references_present
 
 
 GROUP = "hydrodynamics"
+PRODUCTS = {group: tuple(part for part in PARTS if config.get(part)) for group, config in GROUPS.items()}
 BATCH_NAME = re.compile(r"(\d{10})_(\d{10})")
 QUEUE_NAME = re.compile(rf"{GROUP}-(\d{{4}})-(\d{{4}})\.queue\.stdout\.log")
 QUEUE_EVENT = re.compile(r"^\S+ (Starting|Verified) (\d{4})(?:\s|$)")
+GROUP_QUEUE_NAME = re.compile(r"mars-(\d{4})-other-groups\..*stdout\.log")
+GROUP_EVENT = re.compile(r"^\S+ (Starting|Verified) (\w+) (\d{4})(?: (archive samples))?$")
 CHUNK_DIRS = ("chunks", "benchmark_chunks", "tape_pilot_chunks")
 JOB_STATES = {
     "Request submitted": "submitted",
@@ -93,8 +97,8 @@ def writer_running(path):
         return None
 
 
-def activity_from_logs(log_dir, year):
-    logs = [(stamp.st_mtime, path) for path in log_dir.glob(f"{GROUP}-{year}.*stdout.log")
+def activity_from_logs(log_dir, year, group=GROUP):
+    logs = [(stamp.st_mtime, path) for path in log_dir.glob(f"{group}-{year}.*stdout.log")
             if (stamp := file_stat(path))]
     if not logs:
         return None, None, None
@@ -147,19 +151,33 @@ def timing_detail(timing, catalogue_s):
             if total is not None and timing.get("cycles") else None}
 
 
-def snapshot(root, log_dir, year, *, running):
-    product = root / "full_range" / GROUP / "surface"
+def product_path(root, group, part):
+    directory = root / "full_range" / group / part
+    return directory / "global" if group == "shipping" else directory
+
+
+def snapshot(root, log_dir, year, *, running, group=GROUP, part="surface"):
+    product = product_path(root, group, part)
     folder = product / str(year)
-    plan = package(GROUP, "surface")
+    plan = package(group, part)
     timeline = cycles(year)
     cycle_index = {cycle.strftime("%Y%m%d%H"): i for i, cycle in enumerate(timeline)}
+    receipt = read_json(folder / "verified.json")
+    reuse = read_json(folder / "field-reuse.json")
+    supplemental = (receipt.get("kind") == "supplemental" if isinstance(receipt, dict)
+                    else isinstance(reuse, dict))
+    stored_params = ((receipt or {}).get("parameters") or (reuse or {}).get("download_parameters", {})
+                     if supplemental else plan["parameters"])
+    references = ((receipt or {}).get("references") or (reuse or {}).get("sources", [])
+                  if supplemental else [])
     now = datetime.now(timezone.utc)
-    log_state, active_batch, error_log = activity_from_logs(log_dir, year)
+    log_state, active_batch, error_log = activity_from_logs(log_dir, year, group)
     confirmed = set()
     files = {}
     partials = {}
     stored_bytes = 0
-    for directory in (folder / name for name in CHUNK_DIRS):
+    for name in (("supplemental_chunks",) if supplemental else CHUNK_DIRS):
+        directory = folder / name
         for path in directory.glob("*"):
             if path.suffix not in (".grib", ".part"):
                 continue
@@ -177,12 +195,12 @@ def snapshot(root, log_dir, year, *, running):
                 files[path.stem] = stamp.st_size
                 stored_bytes += stamp.st_size
 
-    target = folder / f"{GROUP}_surface_{year}.grib"
-    receipt = read_json(folder / "verified.json")
+    target = folder / annual_filename(group, part, year, supplemental=supplemental)
     stamp = file_stat(target)
     complete = bool(stamp and stamp.st_size and isinstance(receipt, dict)
                     and receipt.get("bytes") == stamp.st_size and receipt.get("file") == target.name
-                    and receipt.get("year") == year and receipt.get("cycles") == len(timeline))
+                    and receipt.get("year") == year and receipt.get("cycles") == len(timeline)
+                    and (not supplemental or references_present(root, references, year, len(timeline))))
     if complete:
         confirmed.update(range(len(timeline)))
         stored_bytes += stamp.st_size
@@ -308,7 +326,10 @@ def snapshot(root, log_dir, year, *, running):
                           ("batch", "number_of_fields", "number_of_tapes", "list_s")} if last_cost else None,
             "recent": recent, "transfer": transfer, "next_order": next_order,
             "area": plan["area_nwse"], "grid": plan["grid_degrees"],
-            "parameters": list(plan["parameters"]), "cycles_utc": plan["cycles_utc"],
+            "parameters": list(stored_params), "supplemental": supplemental,
+            "references": [{"label": GROUPS[source["group"]]["name"], "count": len(source["parameters"])}
+                           for source in references],
+            "levels": plan["levels"], "cycles_utc": plan["cycles_utc"],
             "horizons": plan["horizon_before_after_hours"], "cutover": plan["first_upgraded_run_utc"],
             "directory": str(folder)}
 
@@ -329,30 +350,96 @@ def queue_progress(log_dir):
     return latest[1:] if latest else (None, None, None)
 
 
-def dashboard_status(root, log_dir, preferred_year, requested_year):
+def group_queue_progress(log_dir):
+    logs = [(stamp.st_mtime, path, int(name[1])) for path in log_dir.glob("mars-*-other-groups.*stdout.log")
+            if (name := GROUP_QUEUE_NAME.fullmatch(path.name)) and (stamp := file_stat(path))]
+    if not logs:
+        return None, None, None
+    _, latest, year = max(logs)
+    for line in reversed(tail(latest)):
+        if "Shipping samples verified. Annual merge needs" in line:
+            return "shipping", year, "paused"
+        event = GROUP_EVENT.fullmatch(line)
+        if event and event[2] in PRODUCTS:
+            phase = "sampling" if event[4] else event[1].lower()
+            return event[2], int(event[3]), phase
+    return None, None, None
+
+
+def dashboard_status(root, log_dir, preferred_year, requested_year, requested_group=None, requested_part=None):
     years = sorted(CONFIG["years"])
-    product = root / "full_range" / GROUP / "surface"
-    running = writer_running(product / ".writer")
-    queue_year, queue_end, queue_event = queue_progress(log_dir)
-    active_year = None
-    if running:
-        active_year = next((year for year in years if writer_running(product / str(year) / ".writer")), None)
-        # The already running queue predates per-year locks.
-        if active_year is None and queue_event == "Starting" and queue_year in years:
-            active_year = queue_year
+    legacy_year, legacy_end, legacy_event = queue_progress(log_dir)
+    queue_group, queue_year, queue_phase = group_queue_progress(log_dir)
+    active = {}
+    for group, parts in PRODUCTS.items():
+        for part in parts:
+            product = product_path(root, group, part)
+            if not writer_running(product / ".writer"):
+                continue
+            year = next((y for y in years if writer_running(product / str(y) / ".writer")), None)
+            if year is None and group == GROUP and legacy_event == "Starting":
+                year = legacy_year  # Older hydrodynamics runs predate the per-year lock.
+            if year is None and group == queue_group and queue_phase == "sampling":
+                year = queue_year
+            if year in years:
+                active[group, part] = year
 
-    snapshots = {year: snapshot(root, log_dir, year, running=running if year == active_year else False)
-                 for year in years}
-    if queue_year is not None:
-        for year, data in snapshots.items():
-            if queue_year < year <= queue_end and data["state"] == "idle":
-                data["state"] = "waiting"
+    active_group, active_part = next(iter(active), (None, None))
+    active_year = active.get((active_group, active_part))
+    group = requested_group or active_group or queue_group or GROUP
+    group_part, group_active_year = next(((p, y) for (g, p), y in active.items() if g == group), (None, None))
+    part = requested_part or group_part or PRODUCTS[group][0]
+    overview_year = active_year or queue_year or preferred_year or years[-1]
+    if overview_year not in years:
+        overview_year = years[-1]
 
-    latest_verified = next((year for year in reversed(years) if snapshots[year]["state"] == "verified"), None)
-    selected = requested_year or active_year or preferred_year or queue_year or latest_verified or years[0]
-    overview = [{key: data[key] for key in ("year", "state", "verified", "total")}
-                for data in snapshots.values()]
-    return {**snapshots[selected], "years": overview, "active_year": active_year}
+    queued_groups = list(PRODUCTS)
+    queue_running = queue_group == active_group and queue_year == active_year and queue_phase in {"starting", "sampling"}
+    after_current = queued_groups[queued_groups.index(queue_group) + 1:] if queue_running else []
+    snapshots = {}
+
+    def get_snapshot(group, part, year):
+        key = group, part, year
+        if key not in snapshots:
+            running = active.get((group, part)) == year
+            data = snapshot(root, log_dir, year, group=group, part=part, running=running)
+            if data["state"] == "idle":
+                if group in after_current and year == queue_year:
+                    data["state"] = "waiting"
+                elif group == GROUP and legacy_year is not None and legacy_year < year <= legacy_end:
+                    data["state"] = "waiting"
+                elif (group, year, queue_phase) == (queue_group, queue_year, "paused"):
+                    data["state"] = "paused"
+            if running and (group, year, queue_phase) == (queue_group, queue_year, "sampling") and not writer_running(
+                    product_path(root, group, part) / str(year) / ".writer"):
+                data["state"] = "sampling"
+            snapshots[key] = data
+        return snapshots[key]
+
+    def summary(data):
+        return {key: data[key] for key in ("year", "state", "verified", "total")}
+
+    history = [summary(get_snapshot(group, part, year)) for year in years]
+    selected_year = requested_year or group_active_year or preferred_year or (queue_year if group == queue_group else None)
+    if selected_year not in years:
+        selected_year = next((item["year"] for item in reversed(history) if item["state"] == "verified"), overview_year)
+    products = [{"part": p, **summary(get_snapshot(group, p, selected_year))} for p in PRODUCTS[group]]
+    groups = []
+    for name, parts in PRODUCTS.items():
+        items = [get_snapshot(name, p, overview_year) for p in parts]
+        states = [item["state"] for item in items]
+        current = next((p for p in parts if active.get((name, p)) == overview_year), None)
+        state = get_snapshot(name, current, overview_year)["state"] if current else None
+        if state is None:
+            state = next((s for s in states if s not in {"verified", "idle", "waiting"}), None)
+        if state is None:
+            state = "verified" if all(s == "verified" for s in states) else "waiting" if "waiting" in states else "idle"
+        groups.append({"group": name, "label": GROUPS[name]["name"], "year": overview_year, "state": state,
+                       "products": len(parts), "verified": sum(item["verified"] for item in items),
+                       "total": sum(item["total"] for item in items)})
+    return {**get_snapshot(group, part, selected_year), "group": group, "group_label": GROUPS[group]["name"],
+            "part": part, "products": products, "years": history, "active_year": active.get((group, part)),
+            "active_group": active_group, "active_part": active_part, "groups": groups, "overview_year": overview_year}
 
 
 def main():
@@ -376,13 +463,23 @@ def main():
             url = urlsplit(self.path)
             path = url.path
             if path == "/api/status":
-                selection = parse_qs(url.query, keep_blank_values=True).get("year")
+                query = parse_qs(url.query, keep_blank_values=True)
+                selection = query.get("year")
                 if selection is not None and (len(selection) != 1 or selection[0] not in map(str, CONFIG["years"])):
                     self.send_error(400, "Unknown download year")
                     return
                 requested_year = int(selection[0]) if selection else None
+                group = query.get("group", [None])
+                part = query.get("part", [None])
+                if len(group) != 1 or (group[0] is not None and group[0] not in PRODUCTS):
+                    self.send_error(400, "Unknown download group")
+                    return
+                if len(part) != 1 or (part[0] is not None and part[0] not in PRODUCTS.get(group[0], ())):
+                    self.send_error(400, "Unknown download product")
+                    return
                 try:
-                    body = json.dumps(dashboard_status(root, log_dir, args.year, requested_year)).encode("utf-8")
+                    body = json.dumps(dashboard_status(root, log_dir, args.year, requested_year,
+                                                       group[0], part[0])).encode("utf-8")
                 except OSError:
                     self.send_error(503, "Download status unavailable")
                     return

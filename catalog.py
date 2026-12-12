@@ -5,6 +5,8 @@ import csv
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from reuse_fields import annual_filename, references_present
+
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "catalog" / "assets.csv"
@@ -85,19 +87,30 @@ def main():
         if args.group == "shipping":
             directory /= "global"
         directory /= str(args.year)
-        name = f"{args.group}_{part}_{args.year}.grib"
+        receipt_path = local_path(paths, args.storage, (directory / "verified.json").as_posix())
+        if receipt_path is None:
+            parser.error(f"Map {args.storage} in .local/locations.json first")
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+        supplemental = receipt.get("kind") == "supplemental"
+        name = annual_filename(args.group, part, args.year, supplemental=supplemental)
         relative = (directory / name).as_posix()
         path = local_path(paths, args.storage, relative)
-        if path is None:
-            parser.error(f"Map {args.storage} in .local/locations.json first")
-        receipt = json.loads(path.with_name("verified.json").read_text(encoding="utf-8-sig"))
         if (receipt["year"] != args.year or receipt["cycles"] != expected_cycles
                 or receipt["file"] != name or receipt["fields"] <= 0
                 or not path.is_file() or path.stat().st_size != receipt["bytes"] or receipt["bytes"] <= 0):
             raise ValueError(f"Annual file and verification receipt disagree: {relative}")
+        scope = f"{args.year} UTC initializations"
+        if supplemental:
+            params = list(receipt["parameters"])
+            shared = [param for source in receipt["references"] for param in source["parameters"]]
+            if (not params or len(params + shared) != len(set(params + shared))
+                    or set(params + shared) != set(fields[part])
+                    or not references_present(Path(paths[args.storage]), receipt["references"], args.year, expected_cycles)):
+                raise ValueError(f"Supplemental fields and shared archives do not cover the product: {relative}")
+            scope += f" | supplemental: {'/'.join(params)} | shared fields: see verified.json"
         updates[relative] = dict(task_id=task, storage_id=args.storage, relative_path=relative,
                                  status="annual_verified", bytes=receipt["bytes"], fields=receipt["fields"],
-                                 cycles=expected_cycles, scope=f"{args.year} UTC initializations")
+                                 cycles=expected_cycles, scope=scope)
     rows = [r for r in rows if (r["storage_id"] != args.storage or r["relative_path"] not in updates)]
     tmp = ASSETS.with_suffix(".csv.tmp")
     with tmp.open("w",encoding="utf8",newline="") as f:

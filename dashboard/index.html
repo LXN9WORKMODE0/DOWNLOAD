@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>水动力下载监控</title>
+  <title>ECMWF 下载监控</title>
   <link rel="stylesheet" href="/dashboard.css">
   <script src="/dashboard.js" defer></script>
 </head>
@@ -29,17 +29,25 @@
   <main class="shell">
     <div class="page-heading">
       <div>
-        <h1>水动力组<span id="year"></span></h1>
-        <p>IFS 确定性预报 <span aria-hidden="true">/</span> 大气单层 <span aria-hidden="true">/</span> 历史归档</p>
+        <h1><strong id="group-name">ECMWF 历史预报</strong><span id="year"></span></h1>
+        <p>IFS 确定性预报 <span aria-hidden="true">/</span> <span class="product-name" id="product-name">历史归档</span></p>
       </div>
       <p class="timestamp">最近更新 <time id="updated">—</time></p>
     </div>
     <p class="notice" id="offline" role="alert" hidden>数据读取失败。正在显示上次读取结果，面板会自动重试。</p>
 
+    <section class="years" aria-labelledby="groups-heading">
+      <div class="section-heading">
+        <h2 id="groups-heading">分组进度</h2>
+        <button id="follow-year" class="follow-year" type="button" aria-pressed="true">跟随当前任务</button>
+      </div>
+      <div class="year-grid group-grid" id="group-grid"></div>
+    </section>
+
     <section class="years" aria-labelledby="years-heading">
       <div class="section-heading">
         <h2 id="years-heading">年度总览</h2>
-        <button id="follow-year" class="follow-year" type="button" aria-pressed="true">跟随当前任务</button>
+        <label class="batch-filter" id="product-filter" hidden><span>产品</span><select id="product-select"></select></label>
       </div>
       <div class="year-grid" id="year-grid"></div>
     </section>
@@ -110,7 +118,8 @@
           <div><dt>每日起报</dt><dd id="cycles">—</dd></div>
           <div><dt>预报时效上限</dt><dd id="horizons">—</dd></div>
           <div><dt>IFS 时效切换</dt><dd id="cutover">—</dd></div>
-          <div><dt>变量</dt><dd id="parameters" class="code">—</dd></div>
+          <div><dt id="parameters-label">变量</dt><dd id="parameters" class="code">—</dd></div>
+          <div id="field-references" hidden><dt>共同字段来源</dt><dd id="reference-groups">—</dd></div>
           <div><dt>输出目录</dt><dd id="directory" class="code path">—</dd></div>
         </dl>
       </section>

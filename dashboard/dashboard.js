@@ -15,7 +15,9 @@ const phases = {
   merging: ["正在合并年度文件", "全年起报已齐，正在生成并核验年度 GRIB。"],
   verified: ["年度文件已核验", "全年归档文件已生成。"],
   error: ["下载异常", "请查看本机下载进程的错误日志。"],
-  waiting: ["等待前序年份", "队列会在前序年份完成核验后启动本年。"],
+  waiting: ["等待前序任务", "队列会在前序任务核验后启动。"],
+  sampling: ["海运资料试取中", "正在取样估算全年归档所需空间。"],
+  paused: ["已暂停", "海运全年归档空间待确认。"],
   idle: ["下载进程未运行", "显示本机已保存的下载结果。"],
   unknown: ["运行状态不可用", "当前无法读取下载锁。"],
 };
@@ -29,7 +31,9 @@ const liveTimer = { catalogue: "catalogue", submitted: "queue", queued: "queue",
   processing: "processing", transferring: "transferring", validation: "validation" };
 const yearStates = { verified: "已完成", catalogue: "查档案", preflight: "环境检查", processing: "远端处理",
   queued: "远端排队", submitted: "已提交", ready: "待传输", transferring: "下载中", validation: "核验中",
-  merging: "合并中", waiting: "待前序完成", idle: "未运行", error: "异常", unknown: "状态不明" };
+  merging: "合并中", waiting: "待前序完成", sampling: "试取中", paused: "已暂停", idle: "未运行",
+  error: "异常", unknown: "状态不明" };
+const partNames = { surface: "大气单层", pressure: "大气等压面", wave: "海浪单层" };
 
 function text(id, value) {
   const node = byId(id);
@@ -133,18 +137,69 @@ let lastBatches;
 let allBatches = [];
 let cutover = "";
 let year;
-let pinnedYear = null;
+let group;
+let part;
+let pinned = null;
 const yearCards = new Map();
+const groupCards = new Map();
 const followYear = byId("follow-year");
 const monthFilter = byId("batch-month");
+const productFilter = byId("product-select");
 for (let month = 1; month <= 12; month += 1) {
   const option = element("option", `${month} 月`);
   option.value = String(month);
   monthFilter.append(option);
 }
 
+function renderGroups(data) {
+  text("groups-heading", `${data.overview_year} 年分组进度`);
+  for (const item of data.groups) {
+    if (!groupCards.has(item.group)) {
+      const button = element("button", null, "year-card");
+      button.type = "button";
+      const top = element("span", null, "year-card-top");
+      const status = element("span", null, "row-state");
+      const counts = element("span", null, "year-counts");
+      const bar = element("progress");
+      bar.setAttribute("aria-label", `${item.label}核验进度`);
+      top.append(element("strong", item.label), status);
+      button.append(top, bar, counts);
+      button.addEventListener("click", () => selectTask({ group: item.group, year: Number(button.dataset.year) }));
+      byId("group-grid").append(button);
+      groupCards.set(item.group, { button, status, counts, bar });
+    }
+    const { button, status, counts, bar } = groupCards.get(item.group);
+    const label = yearStates[item.state] || yearStates.unknown;
+    const active = item.group === data.active_group;
+    const unit = item.products > 1 ? "产品起报" : "次起报";
+    button.dataset.year = item.year;
+    button.dataset.selected = String(item.group === data.group);
+    button.dataset.active = String(active);
+    button.setAttribute("aria-pressed", String(item.group === data.group));
+    button.setAttribute("aria-label", `${item.year} 年${item.label}${active ? "，当前任务" : ""}，${label}，已核验 ${item.verified}/${item.total} ${unit}`);
+    status.dataset.state = item.state;
+    status.textContent = label;
+    counts.textContent = `${number.format(item.verified)} / ${number.format(item.total)} ${unit}`;
+    bar.max = item.total;
+    bar.value = item.verified;
+  }
+}
+
+function renderProducts(products, selected) {
+  byId("product-filter").hidden = products.length < 2;
+  const options = products.map(item => {
+    const option = element("option", `${partNames[item.part]} · ${yearStates[item.state]}`);
+    option.value = item.part;
+    return option;
+  });
+  if ([...productFilter.options].map(option => option.text).join() !== options.map(option => option.text).join()) {
+    productFilter.replaceChildren(...options);
+  }
+  productFilter.value = selected;
+}
+
 function renderYears(years, selectedYear, activeYear) {
-  followYear.setAttribute("aria-pressed", String(pinnedYear === null));
+  followYear.setAttribute("aria-pressed", String(pinned === null));
   for (const item of years) {
     if (!yearCards.has(item.year)) {
       const button = element("button", null, "year-card");
@@ -156,7 +211,7 @@ function renderYears(years, selectedYear, activeYear) {
       bar.setAttribute("aria-label", `${item.year} 年核验进度`);
       top.append(element("strong", item.year), status);
       button.append(top, bar, counts);
-      button.addEventListener("click", () => selectYear(item.year));
+      button.addEventListener("click", () => selectTask({ group, year: item.year, part }));
       byId("year-grid").append(button);
       yearCards.set(item.year, { button, status, counts, bar });
     }
@@ -220,11 +275,18 @@ function renderBatches(batches) {
 }
 
 function render(data) {
-  document.title = `${data.year} 水动力组 · 下载监控`;
-  if (year !== data.year) monthFilter.value = "all";
+  document.title = `${data.year} ${data.group_label} · 下载监控`;
+  if (year !== data.year || group !== data.group || part !== data.part) monthFilter.value = "all";
   year = data.year;
+  group = data.group;
+  part = data.part;
   cutover = data.cutover || "";
+  text("group-name", data.group_label);
   text("year", data.year);
+  text("product-name", partNames[part] + (data.levels.length ? ` · ${data.levels.join("/")} hPa` : ""));
+  text("years-heading", `${data.group_label}年度总览`);
+  renderGroups(data);
+  renderProducts(data.products, part);
   renderYears(data.years, data.year, data.active_year);
   text("updated", `${clock.format(new Date(data.updated))} CST`);
   byId("updated").dateTime = data.updated;
@@ -253,12 +315,17 @@ function render(data) {
   renderTransfer(data.transfer);
 
   const [north, west, south, east] = data.area;
-  text("area", `${south}–${north}°N，${west}–${east}°E`);
+  text("area", south === -90 && north === 90 ? "全球" : `${south}–${north}°N，${west}–${east}°E`);
   text("grid", `${data.grid}°`);
   text("cycles", `${data.cycles_utc.map((h) => `${String(h).padStart(2, "0")}:00`).join(" / ")} UTC`);
   text("horizons", `${data.horizons.join(" / ")} 小时`);
   text("cutover", data.cutover ? `${data.cutover.replace("T", " ").slice(0, 16)} UTC` : "—");
-  text("parameters", data.parameters.join(" · "));
+  text("parameters-label", data.supplemental ? "附加变量" : "变量");
+  text("parameters", data.parameters.join(" · ") || "—");
+  byId("field-references").hidden = !data.references?.length;
+  if (data.references?.length) {
+    text("reference-groups", data.references.map(source => `${source.label}（${source.count} 项）`).join("、"));
+  }
   text("directory", data.directory);
   renderMonths(data.months);
   byId("annual-state").dataset.state = data.state;
@@ -274,7 +341,7 @@ async function refresh() {
   clearTimeout(refreshTimer);
   byId("refresh").disabled = true;
   try {
-    const query = pinnedYear === null ? "" : `?year=${pinnedYear}`;
+    const query = pinned === null ? "" : `?${new URLSearchParams(pinned)}`;
     const response = await fetch(`/api/status${query}`, { signal: AbortSignal.timeout(8000) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
@@ -296,13 +363,14 @@ async function refresh() {
   }
 }
 
-function selectYear(selection) {
-  pinnedYear = selection;
-  followYear.setAttribute("aria-pressed", String(pinnedYear === null));
+function selectTask(selection) {
+  pinned = selection;
+  followYear.setAttribute("aria-pressed", String(pinned === null));
   refresh();
 }
 
 byId("refresh").addEventListener("click", refresh);
-followYear.addEventListener("click", () => selectYear(null));
+followYear.addEventListener("click", () => selectTask(null));
+productFilter.addEventListener("change", () => selectTask({ group, year, part: productFilter.value }));
 monthFilter.addEventListener("change", () => renderBatches(allBatches));
 refresh();
