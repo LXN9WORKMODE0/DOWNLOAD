@@ -101,7 +101,7 @@ MARS 目录查询、下单、状态轮询和结果传输均使用系统路由直
 
 用时包含目录查询、服务端处理、传输与本地核验。每种组合在每个时段各测一次，2 和 4 起报未单独计时。上述实测使用先查单起报的旧顺序。发布版已改为先查合单；按这四单的旧日志，2 月和 12 月的合单各可省一次目录查询（36.328 和 148.953 秒）。新顺序的端到端耗时尚待重新实测。
 
-部分 ECMWF GRIB1 表 128 的降水和辐射场只编码预报端点。脚本保留原始字段，计算时段降水或辐射通量时须结合产品累计定义解释窗口。
+部分 ECMWF GRIB1 表 128 的累计场只编码预报端点，包括降水、辐射以及流域水文组的降雪 `sf`、蒸发 `e`、地表径流 `sro` 和地下径流 `ssro`。脚本接受这些字段的原始编码并保留原始报文。解释统计窗口时须结合产品的累计定义。
 
 官方依据：[IFS 49r1 实施与大气、海浪时效表](https://confluence.ecmwf.int/spaces/FCST/pages/414584216/Implementation+of+IFS+Cycle+49r1) · [IFS 大气变量](https://www.ecmwf.int/en/forecasts/datasets/set-i) · [WAM 海浪变量](https://www.ecmwf.int/en/forecasts/datasets/set-ii)。
 

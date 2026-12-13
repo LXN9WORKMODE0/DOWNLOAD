@@ -390,7 +390,7 @@ def validate(path, batch, plan):
                 kind = get("stepType")
                 # Some ECMWF GRIB1 table 128 fields carry only the forecast endpoint.
                 # Accept the native encoding; do not infer or rewrite interval metadata.
-                endpoint_only = (is_accum and param in (169,175,228) and kind == "instant"
+                endpoint_only = (is_accum and param in (8, 9, 144, 169, 175, 182, 228) and kind == "instant"
                                  and plan["stream"] == "oper" and get("edition") == 1
                                  and get("table2Version") == 128 and get("startStep") == lead
                                  and get("timeRangeIndicator") in ((0,1,10) if lead == 0 else (0,10)))
