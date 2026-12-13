@@ -55,6 +55,7 @@ def steps(cycle):
     return list(range(0, early+1, CONFIG["early_step_hours"])) + list(range(early+stride, horizon(cycle)+1, stride))
 
 SIZES = (1, 2, 4, 8)
+HYDROLOGY_SUPPLEMENTAL = frozenset(("sf", "e", "sro", "ssro", "sd", "swvl1", "swvl2", "swvl3", "swvl4"))
 
 
 def save(path, obj):
@@ -476,6 +477,32 @@ def select_batch(root, candidates, plan, *, monthly=False):
             list_s=round(sum(v["list_s"] for v in costs.values()),3))
 
 
+def select_month_order(root, batch, plan):
+    """Check coverage once for the whole remaining month and accept its tape count."""
+    name = tag(batch)
+    cost_log = root / "costs.jsonl"
+    cached = None
+    # Older hydrology catalogue rows may refer to a different parameter selection.
+    if plan["group"] == "hydrodynamics" and cost_log.is_file():
+        for line in cost_log.read_text(encoding="utf8").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row["batch"] == name:
+                cached = row
+    reused = cached is not None and cached["field_count_ok"]
+    cost = cached if reused else archive_cost(root, batch, plan)
+    if not cost["field_count_ok"]:
+        raise ValueError(f"Unexpected MARS field count for monthly order {name}: {cost['number_of_fields']}")
+    print(f"Monthly order {name}: {cost['number_of_fields']} fields, {cost['number_of_tapes']} tapes"
+          f" ({'saved' if reused else 'fresh'} catalogue result)", flush=True)
+    return batch, dict(tapes=cost["number_of_tapes"], baseline_tapes=None, baseline_queried=False,
+                       tape_files=cost.get("number_of_tape_files"), listed_fields=cost["number_of_fields"],
+                       list_calls=0 if reused else 1, list_s=0.0 if reused else cost["list_s"],
+                       reused_catalogue=reused)
+
+
 def fetch(root, batch, plan, cost, trial=None, notify=None, *, pending=None, on_transfer=None, chunk_dir="chunks"):
     folder = root / str(batch[0].year) / ("tape_pilot_chunks" if trial else chunk_dir)
     folder.mkdir(parents=True, exist_ok=True)
@@ -656,7 +683,7 @@ def summarize(root, year):
     return result
 
 
-def annual(root, year, width, plan, monthly_from=None, *, data_root=None):
+def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=False, data_root=None):
     timeline = cycles(year)
     folder = root / str(year)
     folder.mkdir(exist_ok=True)
@@ -668,6 +695,10 @@ def annual(root, year, width, plan, monthly_from=None, *, data_root=None):
                       if (source := package(group, plan["part"])) is not None]
         reuse = plan_reuse(data_root, folder, timeline, plan, candidates)
     sources, remote_plan = reuse if reuse else ([], plan)
+    if one_order_per_month and plan["group"] == "hydrology" and (
+        not sources or remote_plan["parameters"].keys() != HYDROLOGY_SUPPLEMENTAL
+    ):
+        raise ValueError("Monthly hydrology requires the verified shared archive and exactly nine supplemental fields.")
     fragment_dir = "supplemental_chunks" if reuse else "chunks"
     ordered = []
     if reuse:
@@ -723,7 +754,10 @@ def annual(root, year, width, plan, monthly_from=None, *, data_root=None):
             elif (end_index-index) % 2 and end_index-index > 1:
                 end_index -= 1
             candidates = timeline[index:end_index]
-            batch, cost = select_batch(root, candidates, remote_plan, monthly=monthly)
+            if one_order_per_month:
+                batch, cost = select_month_order(root, candidates, remote_plan)
+            else:
+                batch, cost = select_batch(root, candidates, remote_plan, monthly=monthly)
             receipt = None
             if pipeline or reuse:
                 if reuse:
@@ -737,7 +771,7 @@ def annual(root, year, width, plan, monthly_from=None, *, data_root=None):
                     thread.start()
             return batch, cost, receipt
 
-        pipeline = plan["group"] == "hydrodynamics"
+        pipeline = plan["group"] == "hydrodynamics" or one_order_per_month
         future = None
         with ThreadPoolExecutor(max_workers=1) as executor:
             i = 0
@@ -798,10 +832,18 @@ def main():
     parser.add_argument("--batch", type=int, choices=SIZES, help="explicit cycles per production request")
     parser.add_argument("--monthly-from", type=int, choices=range(1,13), metavar="MONTH",
                         help="for a hydrodynamics year run, try one order per month from MONTH onward")
+    parser.add_argument("--one-order-per-month", action="store_true",
+                        help="2025 hydrodynamics or hydrology: keep monthly orders that span multiple tapes")
     parser.add_argument("--group",choices=[*GROUPS,"all"],default="hydrodynamics")
     args = parser.parse_args()
     if args.monthly_from is not None and (args.action != "year" or args.group != "hydrodynamics"):
         parser.error("--monthly-from requires year --group hydrodynamics")
+    if args.one_order_per_month:
+        if args.action != "year" or args.year != 2025 or args.group not in ("hydrodynamics", "hydrology"):
+            parser.error("--one-order-per-month requires a 2025 hydrodynamics or hydrology year run")
+        if args.monthly_from is not None or args.batch is not None:
+            parser.error("--one-order-per-month sets batching and cannot be combined with --monthly-from or --batch")
+        args.monthly_from = 1
     groups = list(GROUPS) if args.group=="all" else [args.group]
     for group in groups:
         run_group(args,group)
@@ -836,7 +878,8 @@ def run_group(args, group):
                 folder.mkdir(exist_ok=True)
                 with writer_lock(folder / ".writer"):
                     check_access(root)
-                    annual(root,args.year,args.batch or max(SIZES),plan,args.monthly_from,data_root=args.root)
+                    annual(root,args.year,args.batch or max(SIZES),plan,args.monthly_from,
+                           one_order_per_month=args.one_order_per_month, data_root=args.root)
                 continue
             check_access(root)
             if args.action == "benchmark":

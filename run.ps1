@@ -8,6 +8,7 @@ param(
     [int]$Batch = 0,
     [ValidateRange(1,12)]
     [int]$MonthlyFrom,
+    [switch]$OneOrderPerMonth,
     [string]$Python,
     [ValidateSet('hydrodynamics','hydrology','weather','energy','shipping','all')]
     [string]$Group = 'hydrodynamics'
@@ -21,5 +22,6 @@ $arguments = @((Join-Path $PSScriptRoot 'download.py'), $Action, '--year', $Year
 if ($DataRoot) { $arguments += @('--root', $DataRoot) }
 if ($Batch) { $arguments += @('--batch', $Batch) }
 if ($MonthlyFrom) { $arguments += @('--monthly-from', $MonthlyFrom) }
+if ($OneOrderPerMonth) { $arguments += '--one-order-per-month' }
 & $Python @arguments
 exit $LASTEXITCODE
