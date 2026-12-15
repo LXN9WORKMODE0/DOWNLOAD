@@ -1,5 +1,12 @@
 {
   "mars": {
+    "energy-2025": {
+      "surface": {
+        "annual_verified": false,
+        "total_cycles": 730,
+        "verified_cycles": 0
+      }
+    },
     "hydrodynamics-2020": {
       "surface": {
         "annual_verified": true,
@@ -50,5 +57,5 @@
       }
     }
   },
-  "observed_date_cst": "2026-12-14"
+  "observed_date_cst": "2026-12-15"
 }
