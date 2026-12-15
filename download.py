@@ -55,6 +55,7 @@ def steps(cycle):
     return list(range(0, early+1, CONFIG["early_step_hours"])) + list(range(early+stride, horizon(cycle)+1, stride))
 
 SIZES = (1, 2, 4, 8)
+GRIB1_ENDPOINT_TABLES = {8: 128, 9: 128, 144: 128, 169: 128, 175: 128, 182: 128, 228: 128, 228021: 228}
 HYDROLOGY_SUPPLEMENTAL = frozenset(("sf", "e", "sro", "ssro", "sd", "swvl1", "swvl2", "swvl3", "swvl4"))
 
 
@@ -389,11 +390,10 @@ def validate(path, batch, plan):
                 if valid_times.get((cycle,lead)) != (get("validityDate"),get("validityTime")):
                     raise ValueError(f"Incorrect valid time at {ident}")
                 kind = get("stepType")
-                # Some ECMWF GRIB1 table 128 fields carry only the forecast endpoint.
-                # Accept the native encoding; do not infer or rewrite interval metadata.
-                endpoint_only = (is_accum and param in (8, 9, 144, 169, 175, 182, 228) and kind == "instant"
+                # Some ECMWF GRIB1 cumulative fields carry only the forecast endpoint.
+                endpoint_only = (is_accum and kind == "instant" and param in GRIB1_ENDPOINT_TABLES
                                  and plan["stream"] == "oper" and get("edition") == 1
-                                 and get("table2Version") == 128 and get("startStep") == lead
+                                 and get("table2Version") == GRIB1_ENDPOINT_TABLES[param] and get("startStep") == lead
                                  and get("timeRangeIndicator") in ((0,1,10) if lead == 0 else (0,10)))
                 if kind != ("accum" if is_accum else "instant") and not endpoint_only:
                     raise ValueError(f"Unexpected stepType={kind} at {ident}")
@@ -833,14 +833,15 @@ def main():
     parser.add_argument("--monthly-from", type=int, choices=range(1,13), metavar="MONTH",
                         help="for a hydrodynamics year run, try one order per month from MONTH onward")
     parser.add_argument("--one-order-per-month", action="store_true",
-                        help="2025 hydrodynamics or hydrology: keep monthly orders that span multiple tapes")
+                        help="hydrology or hydrodynamics 2025: keep monthly orders that span multiple tapes")
     parser.add_argument("--group",choices=[*GROUPS,"all"],default="hydrodynamics")
     args = parser.parse_args()
     if args.monthly_from is not None and (args.action != "year" or args.group != "hydrodynamics"):
         parser.error("--monthly-from requires year --group hydrodynamics")
     if args.one_order_per_month:
-        if args.action != "year" or args.year != 2025 or args.group not in ("hydrodynamics", "hydrology"):
-            parser.error("--one-order-per-month requires a 2025 hydrodynamics or hydrology year run")
+        eligible = args.group == "hydrology" or (args.group == "hydrodynamics" and args.year == 2025)
+        if args.action != "year" or not eligible:
+            parser.error("--one-order-per-month requires a hydrology year run or a 2025 hydrodynamics year run")
         if args.monthly_from is not None or args.batch is not None:
             parser.error("--one-order-per-month sets batching and cannot be combined with --monthly-from or --batch")
         args.monthly_from = 1
