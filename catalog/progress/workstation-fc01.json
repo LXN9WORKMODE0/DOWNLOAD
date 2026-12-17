@@ -56,6 +56,13 @@
         "verified_cycles": 0
       }
     },
+    "hydrology-2021": {
+      "surface": {
+        "annual_verified": false,
+        "total_cycles": 730,
+        "verified_cycles": 0
+      }
+    },
     "hydrology-2025": {
       "surface": {
         "annual_verified": false,
@@ -64,5 +71,5 @@
       }
     }
   },
-  "observed_date_cst": "2026-12-16"
+  "observed_date_cst": "2026-12-17"
 }
