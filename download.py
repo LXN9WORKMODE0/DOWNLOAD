@@ -54,6 +54,10 @@ def steps(cycle):
     stride = CONFIG["later_step_hours"]
     return list(range(0, early+1, CONFIG["early_step_hours"])) + list(range(early+stride, horizon(cycle)+1, stride))
 
+class IncompleteArchiveError(RuntimeError):
+    """All possible batches were processed, but archive coverage prevents annual verification."""
+
+
 SIZES = (1, 2, 4, 8)
 GRIB1_ENDPOINT_TABLES = {8: 128, 9: 128, 144: 128, 169: 128, 175: 128, 182: 128, 228: 128, 228021: 228}
 HYDROLOGY_SUPPLEMENTAL = frozenset(("sf", "e", "sro", "ssro", "sd", "swvl1", "swvl2", "swvl3", "swvl4"))
@@ -437,6 +441,7 @@ def archive_cost(root, batch, plan, log=None):
     nlevels = len(plan["levels"]) or 1
     maximum = per_cycle * nlevels * len(batch)
     minimum = maximum - len(plan["accumulated_ids"])*nlevels*len(batch)
+    values["minimum_fields"] = minimum
     values["field_count_ok"] = minimum <= values["number_of_fields"] <= maximum
     values["list_s"] = round(time.monotonic()-start,3)
     values["batch"] = tag(batch)
@@ -494,7 +499,11 @@ def select_month_order(root, batch, plan):
     reused = cached is not None and cached["field_count_ok"]
     cost = cached if reused else archive_cost(root, batch, plan)
     if not cost["field_count_ok"]:
-        raise ValueError(f"Unexpected MARS field count for monthly order {name}: {cost['number_of_fields']}")
+        listed = cost["number_of_fields"]
+        if plan["group"] == "hydrology" and listed < cost["minimum_fields"]:
+            return batch, {"listed_fields": listed, "minimum_fields": cost["minimum_fields"],
+                           "list_s": cost["list_s"], "coverage_shortfall": cost["minimum_fields"] - listed}
+        raise ValueError(f"Unexpected MARS field count for monthly order {name}: {listed}")
     print(f"Monthly order {name}: {cost['number_of_fields']} fields, {cost['number_of_tapes']} tapes"
           f" ({'saved' if reused else 'fresh'} catalogue result)", flush=True)
     return batch, dict(tapes=cost["number_of_tapes"], baseline_tapes=None, baseline_queried=False,
@@ -701,6 +710,8 @@ def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=Fa
         raise ValueError("Monthly hydrology requires the verified shared archive and exactly nine supplemental fields.")
     fragment_dir = "supplemental_chunks" if reuse else "chunks"
     ordered = []
+    gap_report = folder / "catalogue-gaps.json"
+    gaps = {}
     if reuse:
         target = folder / annual_filename(plan["group"], plan["part"], year, supplemental=True)
         print("Referencing verified local fields: " + ", ".join(
@@ -758,6 +769,8 @@ def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=Fa
                 batch, cost = select_month_order(root, candidates, remote_plan)
             else:
                 batch, cost = select_batch(root, candidates, remote_plan, monthly=monthly)
+            if cost.get("coverage_shortfall"):
+                return batch, cost, None
             receipt = None
             if pipeline or reuse:
                 if reuse:
@@ -788,6 +801,14 @@ def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=Fa
                         raise ValueError("Prepared MARS order does not match the next uncovered cycle")
                     future = None
                     end_index = i+len(batch)
+                    if cost.get("coverage_shortfall"):
+                        name = tag(batch)
+                        gaps[name] = {**cost, "parameters": remote_plan["parameters"]}
+                        save(gap_report, {"year": year, "batches": gaps})
+                        print(f"Deferred {name}: MARS lists {cost['listed_fields']} fields, "
+                              f"minimum {cost['minimum_fields']}", flush=True)
+                        i = end_index
+                        continue
 
                     def prefetch():
                         nonlocal future
@@ -802,6 +823,8 @@ def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=Fa
                                  on_transfer=prefetch if pipeline else None)
                     ordered.append(path)
                 i = end_index
+        if gaps:
+            raise IncompleteArchiveError(f"MARS catalogue gaps in {', '.join(gaps)}. Verified batches retained.")
         need = sum(p.stat().st_size for p in ordered)
         if shutil.disk_usage(folder).free < need:
             raise OSError("Insufficient free space for annual merge; verified chunks retained.")
@@ -819,6 +842,7 @@ def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=Fa
             raise ValueError("A shared archive no longer matches the supplemental download plan.")
         receipt.update(kind="supplemental", parameters=remote_plan["parameters"], references=sources)
     save(folder / "verified.json", receipt)
+    gap_report.unlink(missing_ok=True)
     if reuse:
         for path in ordered:
             path.unlink()
@@ -890,5 +914,8 @@ def run_group(args, group):
 if __name__ == "__main__":
     try:
         main()
+    except IncompleteArchiveError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(3)
     except (RuntimeError, ValueError, OSError) as exc:
         sys.exit(str(exc))
