@@ -59,6 +59,8 @@ class IncompleteArchiveError(RuntimeError):
 
 
 SIZES = (1, 2, 4, 8)
+MAX_ORDER_BYTES = 50_000_000_000
+MAX_ORDER_FIELDS = 600_000
 GRIB1_ENDPOINT_TABLES = {8: 128, 9: 128, 144: 128, 169: 128, 175: 128, 182: 128, 228: 128, 228021: 228}
 HYDROLOGY_SUPPLEMENTAL = frozenset(("sf", "e", "sro", "ssro", "sd", "swvl1", "swvl2", "swvl3", "swvl4"))
 
@@ -451,11 +453,9 @@ def archive_cost(root, batch, plan, log=None):
     return values
 
 
-def select_batch(root, candidates, plan, *, monthly=False):
+def select_batch(root, candidates, plan):
     """Compare nested selections to the exact first run, using fresh catalogue costs."""
     sizes = [n for n in reversed(SIZES) if n <= len(candidates)]
-    if monthly:
-        sizes = sorted({len(candidates), *sizes, *(n for n in (16, 32) if n < len(candidates))}, reverse=True)
     costs = {}
     def probe(n):
         if n not in costs:
@@ -480,6 +480,35 @@ def select_batch(root, candidates, plan, *, monthly=False):
             baseline_queried=1 in costs,tape_files=accepted.get("number_of_tape_files"),
             listed_fields=accepted["number_of_fields"],list_calls=len(costs),
             list_s=round(sum(v["list_s"] for v in costs.values()),3))
+
+
+def estimate_grib_bytes_per_field(root, plan, *, supplemental):
+    samples = [
+        (row["bytes"] + row["fields"] - 1) // row["fields"]
+        for row in read_timings(root)
+        if row.get("ok") and row.get("bytes", 0) > 0 and row.get("fields", 0) > 0
+        and row.get("archive_cost", {}).get("parameters", None if supplemental else plan["parameters"])
+        == plan["parameters"]
+    ]
+    if samples:
+        # Add 10% headroom to the largest observed mean for this product and selection.
+        return (max(samples) * 11 + 9) // 10
+    north, west, south, east = plan["area_nwse"]
+    delta = plan["grid_degrees"]
+    points = (round((east-west)/delta)+1) * (round((north-south)/delta)+1)
+    # Allow for 32-bit grid values, a bitmap and message metadata before samples exist.
+    return 4 * points + (points + 7) // 8 + 4096
+
+
+def fit_month_order(candidates, plan, bytes_per_field):
+    fields_per_cycle = len(steps(candidates[0])) * len(plan["parameters"]) * (len(plan["levels"]) or 1)
+    capacity = min(MAX_ORDER_FIELDS, MAX_ORDER_BYTES // bytes_per_field) // fields_per_cycle
+    if capacity < 1:
+        raise ValueError(f"A single forecast cycle exceeds the request limit at {candidates[0]:%Y%m%d%H}.")
+    width = min(len(candidates), capacity)
+    if candidates[0].hour == 0 and width > 1:
+        width -= width % 2
+    return candidates[:width], width * fields_per_cycle * bytes_per_field
 
 
 def select_month_order(root, batch, plan):
@@ -692,7 +721,7 @@ def summarize(root, year):
     return result
 
 
-def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=False, data_root=None):
+def annual(root, year, width, plan, monthly_from=1, *, data_root=None):
     timeline = cycles(year)
     folder = root / str(year)
     folder.mkdir(exist_ok=True)
@@ -704,7 +733,7 @@ def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=Fa
                       if (source := package(group, plan["part"])) is not None]
         reuse = plan_reuse(data_root, folder, timeline, plan, candidates)
     sources, remote_plan = reuse if reuse else ([], plan)
-    if one_order_per_month and plan["group"] == "hydrology" and (
+    if monthly_from is not None and plan["group"] == "hydrology" and (
         not sources or remote_plan["parameters"].keys() != HYDROLOGY_SUPPLEMENTAL
     ):
         raise ValueError("Monthly hydrology requires the verified shared archive and exactly nine supplemental fields.")
@@ -744,6 +773,9 @@ def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=Fa
                 pending[first] = (last, receipt)
 
         watch_threads = {}
+        bytes_per_field = None
+        if monthly_from is not None:
+            bytes_per_field = estimate_grib_bytes_per_field(root, remote_plan, supplemental=bool(reuse))
 
         def prepare(index, *, ahead=False):
             while index < len(timeline) and timeline[index] in starts:
@@ -765,10 +797,16 @@ def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=Fa
             elif (end_index-index) % 2 and end_index-index > 1:
                 end_index -= 1
             candidates = timeline[index:end_index]
-            if one_order_per_month:
-                batch, cost = select_month_order(root, candidates, remote_plan)
+            if monthly:
+                chosen, estimated_bytes = fit_month_order(candidates, remote_plan, bytes_per_field)
+                if len(chosen) < len(candidates):
+                    print(f"Monthly range {tag(candidates)} split at {tag(chosen)} for request limits", flush=True)
+                print(f"Checking MARS catalogue for {tag(chosen)} (estimated {estimated_bytes / 1e9:.2f} GB)",
+                      flush=True)
+                batch, cost = select_month_order(root, chosen, remote_plan)
+                cost["estimated_grib_bytes"] = estimated_bytes
             else:
-                batch, cost = select_batch(root, candidates, remote_plan, monthly=monthly)
+                batch, cost = select_batch(root, candidates, remote_plan)
             if cost.get("coverage_shortfall"):
                 return batch, cost, None
             receipt = None
@@ -784,7 +822,7 @@ def annual(root, year, width, plan, monthly_from=None, *, one_order_per_month=Fa
                     thread.start()
             return batch, cost, receipt
 
-        pipeline = plan["group"] == "hydrodynamics" or one_order_per_month
+        pipeline = plan["group"] == "hydrodynamics" or monthly_from is not None
         future = None
         with ThreadPoolExecutor(max_workers=1) as executor:
             i = 0
@@ -855,19 +893,16 @@ def main():
     parser.add_argument("--root", type=Path, default=HERE / "output")
     parser.add_argument("--batch", type=int, choices=SIZES, help="explicit cycles per production request")
     parser.add_argument("--monthly-from", type=int, choices=range(1,13), metavar="MONTH",
-                        help="for a hydrodynamics year run, try one order per month from MONTH onward")
+                        help="use fixed batches before MONTH, then prefer monthly orders (default: January)")
     parser.add_argument("--one-order-per-month", action="store_true",
-                        help="hydrology or hydrodynamics 2025: keep monthly orders that span multiple tapes")
+                        help="explicitly enable the default monthly policy for a year run")
     parser.add_argument("--group",choices=[*GROUPS,"all"],default="hydrodynamics")
     args = parser.parse_args()
-    if args.monthly_from is not None and (args.action != "year" or args.group != "hydrodynamics"):
-        parser.error("--monthly-from requires year --group hydrodynamics")
-    if args.one_order_per_month:
-        eligible = args.group == "hydrology" or (args.group == "hydrodynamics" and args.year == 2025)
-        if args.action != "year" or not eligible:
-            parser.error("--one-order-per-month requires a hydrology year run or a 2025 hydrodynamics year run")
-        if args.monthly_from is not None or args.batch is not None:
-            parser.error("--one-order-per-month sets batching and cannot be combined with --monthly-from or --batch")
+    if (args.monthly_from is not None or args.one_order_per_month) and args.action != "year":
+        parser.error("monthly order options require the year action")
+    if args.one_order_per_month and (args.monthly_from is not None or args.batch is not None):
+        parser.error("--one-order-per-month cannot be combined with --monthly-from or --batch")
+    if args.action == "year" and args.monthly_from is None and args.batch is None:
         args.monthly_from = 1
     groups = list(GROUPS) if args.group=="all" else [args.group]
     for group in groups:
@@ -903,8 +938,7 @@ def run_group(args, group):
                 folder.mkdir(exist_ok=True)
                 with writer_lock(folder / ".writer"):
                     check_access(root)
-                    annual(root,args.year,args.batch or max(SIZES),plan,args.monthly_from,
-                           one_order_per_month=args.one_order_per_month, data_root=args.root)
+                    annual(root,args.year,args.batch or max(SIZES),plan,args.monthly_from,data_root=args.root)
                 continue
             check_access(root)
             if args.action == "benchmark":

@@ -2,7 +2,7 @@
 
 **[查看已发出的下载任务](docs/tasks/README.md)** · [登记一项任务](docs/task-onboarding.md) · **[查看已有数据资产与覆盖图](docs/assets/README.md)** · [查阅下载参数与经验](docs/data-sources.md)
 
-这里按一次下载指令记录目标、进度、存放位置和可以复用的配置。新需求先查已有覆盖，再确定需要补取的部分。使用同一 ECMWF 账户时，按任务串行推进，已有订单先查状态再续跑。水动力组年度任务可在当前批次传输时[预提交下一笔订单](docs/data-sources.md#水动力年度订单预提交)。
+这里按一次下载指令记录目标、进度、存放位置和可以复用的配置。新需求先查已有覆盖，再确定需要补取的部分。使用同一 ECMWF 账户时，按任务串行推进，已有订单先查状态再续跑。各组年度任务可在当前批次传输时[预提交下一笔订单](docs/data-sources.md#年度订单预提交)。
 
 ## 全国 ERA5 再分析任务
 
@@ -70,11 +70,11 @@ py -3.12 -m venv .venv
 
 MARS 目录查询、下单、状态轮询和结果传输均使用系统路由直连，忽略代理环境变量及系统 HTTP 代理。`check` 生成的 `connection.json` 应显示 `network_mode` 为 `direct`。如果 VPN 接管系统路由，需让 ECMWF 流量走本地直连。
 
-水动力组的年度命令可加 `-MonthlyFrom 1`，自 1 月起优先每月一单。遇到业务时效切换、已有部分覆盖或目录成本不符合条件时，在当月拆单。下载一批 GRIB 时可[预提交下一笔订单](docs/data-sources.md#水动力年度订单预提交)。
+五个组的年度生产下载默认按产品和自然月合单。程序保留已核验文件与已提交订单，将当月连续缺失且预报时效相同的起报合为一单。按同产品、同变量组合的已核验 GRIB 估算下载体积并留 10% 余量，无样本时按目标网格估算。预计超过 50 GB 或 60 万场时才因大小拆单。目录仍检查字段覆盖，磁带数量单独记录。下载当前批次时[预提交下一笔订单](docs/data-sources.md#年度订单预提交)。[ECMWF 文件大小上限](https://confluence.ecmwf.int/spaces/WEBAPI/blog/2015/04/29/65223787/Limit%2Btarget%2Bsize) · [场数上限](https://confluence.ecmwf.int/spaces/WEBAPI/blog/2015/04/01/65223785/Limit%2Bnumber%2Bof%2Bfields)
 
 批量队列按组完成 2020–2025 年，再推进下一组。顺序为水动力、流域水文、新能源、天气、海运。已核验年份直接复用，海运逐年估算存储需求后再提交年度批次。
 
-流域水文组可用 `./run.ps1 year -Year 2020 -Group hydrology -OneOrderPerMonth` 按月补取指定年份。程序保留已核验批次和已提交订单，将同一自然月内时效一致、连续缺失的起报合单，并在传输期间准备下一单。目录核对通过后按整批提交，磁带数量不影响合单范围。每单只请求 9 个附加变量 `sf e sro ssro sd swvl1 swvl2 swvl3 swvl4`，其余 8 个变量引用同年已核验的水动力组归档。
+流域水文组可用 `./run.ps1 year -Year 2020 -Group hydrology` 补取指定年份。每单只请求 9 个附加变量 `sf e sro ssro sd swvl1 swvl2 swvl3 swvl4`，其余 8 个变量引用同年已核验的水动力组归档。
 
 ### 水动力组本机监控
 
