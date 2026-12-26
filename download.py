@@ -512,11 +512,11 @@ def fit_month_order(candidates, plan, bytes_per_field):
 
 
 def select_month_order(root, batch, plan):
-    """Check coverage once for the whole remaining month and accept its tape count."""
+    """Check the monthly selection and defer insufficient coverage without submitting it."""
     name = tag(batch)
     cost_log = root / "costs.jsonl"
     cached = None
-    # Older hydrology catalogue rows may refer to a different parameter selection.
+    # Only the fixed hydrodynamics selection can reuse older catalogue rows.
     if plan["group"] == "hydrodynamics" and cost_log.is_file():
         for line in cost_log.read_text(encoding="utf8").splitlines():
             try:
@@ -529,7 +529,7 @@ def select_month_order(root, batch, plan):
     cost = cached if reused else archive_cost(root, batch, plan)
     if not cost["field_count_ok"]:
         listed = cost["number_of_fields"]
-        if plan["group"] == "hydrology" and listed < cost["minimum_fields"]:
+        if listed < cost["minimum_fields"]:
             return batch, {"listed_fields": listed, "minimum_fields": cost["minimum_fields"],
                            "list_s": cost["list_s"], "coverage_shortfall": cost["minimum_fields"] - listed}
         raise ValueError(f"Unexpected MARS field count for monthly order {name}: {listed}")
