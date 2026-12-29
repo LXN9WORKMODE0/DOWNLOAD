@@ -21,6 +21,20 @@
         "verified_cycles": 0
       }
     },
+    "energy-2023": {
+      "surface": {
+        "annual_verified": false,
+        "total_cycles": 730,
+        "verified_cycles": 0
+      }
+    },
+    "energy-2024": {
+      "surface": {
+        "annual_verified": false,
+        "total_cycles": 732,
+        "verified_cycles": 0
+      }
+    },
     "energy-2025": {
       "surface": {
         "annual_verified": false,
@@ -113,5 +127,5 @@
       }
     }
   },
-  "observed_date_cst": "2026-12-28"
+  "observed_date_cst": "2026-12-29"
 }
