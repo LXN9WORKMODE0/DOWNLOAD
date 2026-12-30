@@ -777,9 +777,13 @@ def annual(root, year, width, plan, monthly_from=1, *, data_root=None):
         if monthly_from is not None:
             bytes_per_field = estimate_grib_bytes_per_field(root, remote_plan, supplemental=bool(reuse))
 
-        def prepare(index, *, ahead=False):
+        def skip_verified(index):
             while index < len(timeline) and timeline[index] in starts:
                 index = indexes[starts[timeline[index]][0]] + 1
+            return index
+
+        def prepare(index, *, ahead=False):
+            index = skip_verified(index)
             if index == len(timeline):
                 return None
             first = timeline[index]
@@ -825,6 +829,22 @@ def annual(root, year, width, plan, monthly_from=1, *, data_root=None):
         pipeline = plan["group"] == "hydrodynamics" or monthly_from is not None
         future = None
         with ThreadPoolExecutor(max_workers=1) as executor:
+            # Pick up saved orders before re-querying earlier gaps. The normal pass
+            # below still validates and merges chunks in chronological order.
+            first_missing = skip_verified(0)
+            if pending and first_missing < indexes[min(pending)]:
+                for first in sorted(pending):
+                    batch, cost, receipt = prepare(indexes[first])
+
+                    def prefetch_gap():
+                        nonlocal future
+                        future = executor.submit(prepare, first_missing, ahead=True)
+
+                    path = fetch(root, batch, remote_plan, cost, pending=receipt, chunk_dir=fragment_dir,
+                                 on_transfer=prefetch_gap if pipeline and len(pending) == 1 else None)
+                    starts[first] = (batch[-1], path)
+                    del pending[first]
+
             i = 0
             while i < len(timeline):
                 first = timeline[i]
