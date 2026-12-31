@@ -138,16 +138,42 @@ def submit_order(root, batch, plan, cost):
     receipt = root / f"{tag(batch)}.pending.json"
     if receipt.exists():
         raise ValueError(f"An ECMWF order is already recorded in {receipt}")
+    return send_order(receipt, request(batch, plan), cost)
+
+
+def send_order(receipt, selection, cost, *, previous=None):
     with mars_transport():
         connection = mars_connection()
-        connection.submit(connection.url + "/services/mars/requests", request(batch, plan))
+        connection.submit(connection.url + "/services/mars/requests", selection)
     if not connection.location:
         raise RuntimeError("MARS did not return an order location")
-    save(receipt, {"location": connection.location, "request_id": connection.last["name"],
-                   "submitted_utc": datetime.now(timezone.utc).isoformat(), "cost": cost,
-                   "status_events": [{"status": connection.status or "submitted",
-                                      "utc": datetime.now(timezone.utc).isoformat()}]})
+    submitted = datetime.now(timezone.utc).isoformat()
+    order = {"location": connection.location, "request_id": connection.last["name"],
+             "submitted_utc": submitted, "cost": cost,
+             "status_events": [{"status": connection.status or "submitted", "utc": submitted}]}
+    if previous:
+        order["replaced_request_id"] = previous["request_id"]
+    save(receipt, order)
     return receipt
+
+
+class ServerAbortedOrder(RuntimeError):
+    """MARS confirmed that the order ended because the server closed the connection."""
+
+
+def replace_aborted_order(receipt, target, batch, plan):
+    previous = json.loads(receipt.read_text(encoding="utf-8"))
+    if (previous["status_events"][-1]["status"] != "aborted"
+            or previous.get("replaced_request_id") or previous.get("replacement_started_utc")
+            or (target.exists() and target.stat().st_size)):
+        raise RuntimeError(f"Cannot safely replace MARS order: {receipt}")
+    selection = request(batch, plan)
+    # Persist the attempt before POST so an ambiguous response cannot trigger another submission.
+    previous["replacement_started_utc"] = datetime.now(timezone.utc).isoformat()
+    save(receipt, previous)
+    save(receipt.with_suffix(".aborted.json"), previous)
+    print(f"MARS aborted {tag(batch)} after a server disconnect. Resubmitting once.", flush=True)
+    return send_order(receipt, selection, previous["cost"], previous=previous)
 
 
 def observe_order(receipt, pending, status):
@@ -170,8 +196,17 @@ def watch_order(receipt, stopped):
         headers = {"From": connection.email, "X-ECMWF-KEY": connection.key}
         opener = direct_opener(ecmwf_api.Ignore303)
         while not stopped.is_set() and receipt.exists():
-            with opener.open(Request(pending["location"], headers=headers), timeout=10) as response:
-                status = json.load(response).get("status")
+            try:
+                response = opener.open(Request(pending["location"], headers=headers), timeout=10)
+            except HTTPError as error:
+                if error.code != 400:
+                    raise
+                response = error
+            with response:
+                result = json.load(response)
+                status = result.get("status")
+                if response.status == 400 and status not in ("aborted", "failed", "cancelled"):
+                    raise ValueError("Unexpected MARS order error")
             if stopped.is_set():
                 return
             observe_order(receipt, pending, status)
@@ -243,18 +278,26 @@ def download_pending(receipt, target, log, progress=None):
         if (location.scheme, location.netloc) != (origin.scheme, origin.netloc):
             raise ValueError(f"MARS order location is outside the configured API: {receipt}")
         log(f"Request id: {pending['request_id']}")
-        connection.GET(connection.location)
         status = None
-        while True:
-            if connection.status != status:
-                status = connection.status
-                observe_order(receipt, pending, status)
-                log(f"Request is {status}")
-            if connection.ready():
-                break
-            if status in ("aborted", "failed", "cancelled"):
-                raise RuntimeError(f"MARS order {pending['request_id']} ended with status {status}")
-            connection.wait()
+        try:
+            connection.GET(connection.location)
+            while True:
+                if connection.status != status:
+                    status = connection.status
+                    observe_order(receipt, pending, status)
+                    log(f"Request is {status}")
+                if connection.ready():
+                    break
+                if status in ("aborted", "failed", "cancelled"):
+                    raise RuntimeError(f"MARS order {pending['request_id']} ended with status {status}")
+                connection.wait()
+        except ecmwf_api.APIException as error:
+            result = connection.last or {}
+            if (result.get("name") == pending["request_id"] and result.get("status") == "aborted"
+                    and result.get("error") == "Connection closed by server."):
+                observe_order(receipt, pending, "aborted")
+                raise ServerAbortedOrder(f"MARS aborted {receipt.name}") from error
+            raise
         result = connection.result()
     transfer_result(urljoin(connection.url + "/", result["href"]), result["size"], target, log, progress)
     return connection
@@ -588,7 +631,16 @@ def fetch(root, batch, plan, cost, trial=None, notify=None, *, pending=None, on_
             def progress(downloaded, total, started, window_started, window_bytes):
                 return write_transfer_progress(progress_path, row["batch"], downloaded, total,
                                                started, window_started, window_bytes)
-            connection = download_pending(pending, tmp, log, progress)
+            try:
+                connection = download_pending(pending, tmp, log, progress)
+            except ServerAbortedOrder:
+                replace_aborted_order(pending, tmp, batch, plan)
+                replacement = json.loads(pending.read_text(encoding="utf-8"))
+                row["order_submitted_utc"] = replacement["submitted_utc"]
+                row["submission_lead_s"] = 0
+                events.clear()
+                log("Request submitted")
+                connection = download_pending(pending, tmp, log, progress)
         done = time.monotonic()
         row["bytes"] = tmp.stat().st_size
         transfer = events.get("transfer")
@@ -601,6 +653,8 @@ def fetch(root, batch, plan, cost, trial=None, notify=None, *, pending=None, on_
             row["pickup_to_ready_s"] = round(completed-start, 3)
             receipt_data = json.loads(pending.read_text(encoding="utf-8"))
             transitions = receipt_data.get("status_events", [])
+            if "replaced_request_id" in receipt_data:
+                row["replaced_request_id"] = receipt_data["replaced_request_id"]
             submitted_at = receipt_data.get("submitted_utc")
             active_at = next((item["utc"] for item in transitions if item["status"] == "active"), None)
             complete_at = next((item["utc"] for item in transitions if item["status"] == "complete"), None)
