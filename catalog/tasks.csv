@@ -19,7 +19,7 @@ energy-2023,energy,2023,annual_verified,workstation-fc01,ifs-annual-fc01
 energy-2025,energy,2025,annual_verified,workstation-fc01,ifs-annual-fc01
 weather-2024,weather,2024,queued,workstation-fc01,ifs-annual-fc01
 weather-2020,weather,2020,paused,workstation-fc01,ifs-annual-fc01
-weather-2021,weather,2021,queued,workstation-fc01,ifs-annual-fc01
+weather-2021,weather,2021,running,workstation-fc01,ifs-annual-fc01
 weather-2022,weather,2022,queued,workstation-fc01,ifs-annual-fc01
 weather-2023,weather,2023,queued,workstation-fc01,ifs-annual-fc01
 weather-2025,weather,2025,queued,workstation-fc01,ifs-annual-fc01
