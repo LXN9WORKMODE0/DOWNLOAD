@@ -125,7 +125,31 @@
         "total_cycles": 730,
         "verified_cycles": 0
       }
+    },
+    "weather-2020": {
+      "pressure": {
+        "annual_verified": false,
+        "total_cycles": 732,
+        "verified_cycles": 0
+      },
+      "surface": {
+        "annual_verified": false,
+        "total_cycles": 732,
+        "verified_cycles": 0
+      }
+    },
+    "weather-2021": {
+      "pressure": {
+        "annual_verified": false,
+        "total_cycles": 730,
+        "verified_cycles": 0
+      },
+      "surface": {
+        "annual_verified": false,
+        "total_cycles": 730,
+        "verified_cycles": 0
+      }
     }
   },
-  "observed_date_cst": "2026-12-31"
+  "observed_date_cst": "2027-01-01"
 }
