@@ -379,12 +379,44 @@ def request(batch, plan):
     hours = sorted({d.strftime("%H") for d in batch})
     if len(dates) * len(hours) != len(batch):
         raise ValueError("MARS date/time Cartesian product would include extra cycles.")
+    parameters = plan["parameters"].copy()
+    if plan["levtype"] == "pl" and parameters.get("gh") == 156:
+        # MARS stores geopotential (129) for these operational pressure levels.
+        parameters["gh"] = 129
     return dict(**{"class": "od"}, stream=plan["stream"], type="fc", expver="1", levtype=plan["levtype"],
                 **({"levelist": "/".join(map(str,plan["levels"]))} if plan["levels"] else {}),
                 date="/".join(dates), time="/".join(hours),
-                step="/".join(map(str, steps(batch[0]))), param="/".join(map(str, plan["parameters"].values())),
+                step="/".join(map(str, steps(batch[0]))), param="/".join(map(str, parameters.values())),
                 area="/".join(map(str, plan["area_nwse"])), grid="/".join([str(plan["grid_degrees"])]*2),
                 expect="any")  # Independently check every requested field below.
+
+
+def convert_geopotential(source, output):
+    """Convert IFS pressure-level z to geopotential metres, copying the other messages verbatim."""
+    offset = 0
+    with source.open("rb") as src, output.open("wb") as dst:
+        while (gid := ec.codes_grib_new_from_file(src)) is not None:
+            try:
+                offset += ec.codes_get_message_size(gid)
+                if offset != src.tell():
+                    raise ValueError(f"Unexpected GRIB framing in {source}")
+                if ec.codes_get(gid, "paramId") == 129:
+                    if (ec.codes_get(gid, "typeOfLevel") != "isobaricInhPa"
+                            or ec.codes_get(gid, "units") != "m**2 s**-2"):
+                        raise ValueError(f"Unexpected geopotential metadata in {source}")
+                    values = ec.codes_get_values(gid)
+                    if ec.codes_get(gid, "bitmapPresent"):
+                        valid = ec.codes_get_array(gid, "bitmap").astype(bool)
+                        values[valid] /= 9.80665
+                    else:
+                        values /= 9.80665
+                    ec.codes_set(gid, "paramId", 156)
+                    ec.codes_set_values(gid, values)
+                dst.write(ec.codes_get_message(gid))
+            finally:
+                ec.codes_release(gid)
+        if offset != source.stat().st_size:
+            raise ValueError(f"Incomplete GRIB in {source}")
 
 
 def validate(path, batch, plan):
@@ -476,7 +508,18 @@ def archive_cost(root, batch, plan, log=None):
     path = directory / (tag(batch) + ".txt")
     tmp = path.with_suffix(".part")
     start = time.monotonic()
-    execute_mars(mars, tmp, log or (lambda msg: None))
+    # Keep the LIST receipt until its result has been downloaded and parsed.
+    receipt = path.with_suffix(".list.json")
+    if receipt.exists():
+        saved = json.loads(receipt.read_text(encoding="utf8"))
+        if saved["cost"]["selection"] != selection:
+            raise ValueError(f"Saved MARS catalogue query differs from the current plan: {receipt}")
+        print(f"Resuming catalogue result for {tag(batch)}", flush=True)
+    else:
+        if tmp.exists() and tmp.stat().st_size:
+            tmp.replace(path.with_suffix(".previous.part"))
+        send_order(receipt, mars, {"selection": selection})
+    connection = download_pending(receipt, tmp, log or (lambda msg: None))
     raw = tmp.read_text(encoding="utf8")
     keys = re.findall(r"(?m)^\s*(\w+)\s*=\s*(\d+)\s*;",raw)
     values = {k:int(v) for k,v in keys}
@@ -491,6 +534,7 @@ def archive_cost(root, batch, plan, log=None):
     values["list_s"] = round(time.monotonic()-start,3)
     values["batch"] = tag(batch)
     tmp.replace(path)
+    retire_order(receipt, connection)
     with (root/"costs.jsonl").open("a",encoding="utf8") as log:
         log.write(json.dumps(values)+"\n")
     return values
@@ -570,17 +614,24 @@ def select_month_order(root, batch, plan):
                 cached = row
     reused = cached is not None and cached["field_count_ok"]
     cost = cached if reused else archive_cost(root, batch, plan)
+    calls = 0 if reused else 1
+    list_seconds = 0.0 if reused else cost["list_s"]
+    if not cost["field_count_ok"] and cost["number_of_fields"] < cost["minimum_fields"]:
+        print(f"Rechecking short catalogue result for {name}", flush=True)
+        cost = archive_cost(root, batch, plan)
+        calls += 1
+        list_seconds = round(list_seconds + cost["list_s"], 3)
     if not cost["field_count_ok"]:
         listed = cost["number_of_fields"]
         if listed < cost["minimum_fields"]:
             return batch, {"listed_fields": listed, "minimum_fields": cost["minimum_fields"],
-                           "list_s": cost["list_s"], "coverage_shortfall": cost["minimum_fields"] - listed}
+                           "list_s": list_seconds, "list_calls": calls, "coverage_shortfall": cost["minimum_fields"] - listed}
         raise ValueError(f"Unexpected MARS field count for monthly order {name}: {listed}")
     print(f"Monthly order {name}: {cost['number_of_fields']} fields, {cost['number_of_tapes']} tapes"
           f" ({'saved' if reused else 'fresh'} catalogue result)", flush=True)
     return batch, dict(tapes=cost["number_of_tapes"], baseline_tapes=None, baseline_queried=False,
                        tape_files=cost.get("number_of_tape_files"), listed_fields=cost["number_of_fields"],
-                       list_calls=0 if reused else 1, list_s=0.0 if reused else cost["list_s"],
+                       list_calls=calls, list_s=list_seconds,
                        reused_catalogue=reused)
 
 
@@ -615,11 +666,11 @@ def fetch(root, batch, plan, cost, trial=None, notify=None, *, pending=None, on_
             print(msg, flush=True)
         elif msg.startswith(("Transfering ", "Transferring ")):
             events.setdefault("transfer_utc", datetime.now(timezone.utc).isoformat())
+            if notify is None:
+                print(msg, flush=True)
             if "transfer" not in events and on_transfer is not None:
                 on_transfer()
             events.setdefault("transfer", time.monotonic())
-            if notify is None:
-                print(msg, flush=True)
         elif msg.startswith("Transfer rate "):
             events["last_transfer_end"] = time.monotonic()
         elif msg.startswith("Request id: "):
@@ -681,9 +732,19 @@ def fetch(root, batch, plan, cost, trial=None, notify=None, *, pending=None, on_
             print("Validation started", flush=True)
         if notify is not None:
             notify("Validation started")
-        row["fields"] = validate(tmp, batch, plan)
+        if plan["levtype"] == "pl" and plan["parameters"].get("gh") == 156:
+            converted = tmp.with_suffix(".converted")
+            try:
+                convert_geopotential(tmp, converted)
+                row["fields"] = validate(converted, batch, plan)
+                converted.replace(target)
+            finally:
+                converted.unlink(missing_ok=True)
+            tmp.unlink()
+        else:
+            row["fields"] = validate(tmp, batch, plan)
+            tmp.replace(target)
         row["validation_s"] = round(time.monotonic()-done, 3)
-        tmp.replace(target)
         row["phase"] = "verified"
         row["ok"] = True
     except Exception as exc:
@@ -953,6 +1014,8 @@ def annual(root, year, width, plan, monthly_from=1, *, data_root=None):
         if not references_present(data_root, sources, year, len(timeline)):
             raise ValueError("A shared archive no longer matches the supplemental download plan.")
         receipt.update(kind="supplemental", parameters=remote_plan["parameters"], references=sources)
+    if plan["levtype"] == "pl" and plan["parameters"].get("gh") == 156:
+        receipt["geopotential_height"] = "gh (156, gpm), derived from z (129, m^2/s^2) / 9.80665 when stored as geopotential"
     save(folder / "verified.json", receipt)
     gap_report.unlink(missing_ok=True)
     if reuse:
