@@ -149,7 +149,19 @@
         "total_cycles": 730,
         "verified_cycles": 0
       }
+    },
+    "weather-2022": {
+      "pressure": {
+        "annual_verified": false,
+        "total_cycles": 730,
+        "verified_cycles": 0
+      },
+      "surface": {
+        "annual_verified": false,
+        "total_cycles": 730,
+        "verified_cycles": 0
+      }
     }
   },
-  "observed_date_cst": "2027-01-01"
+  "observed_date_cst": "2027-01-02"
 }
